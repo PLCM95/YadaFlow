@@ -608,10 +608,12 @@ final class YadeaOutput {
                     cachedJPEG = encodeJPEG(image.transformed(by: CGAffineTransform(translationX: 0, y: -offset)).cropped(to: bounds))
                 } else {
                     guard let image = dashboardFrame ?? latest else { return }
+                    let isCarPlaySource = dashboardFrame == nil
                     let activeFraming = dashboardFrame != nil ? YadeaFraming(scalePercent: 100, verticalPercent: -25) : framing
                     let frame = fittedImage(image, width: navConfig.width, height: targetHeight,
                                             area: area, framing: activeFraming,
-                                            fitInside: displayArea != .init() || !legacyFiveInch)
+                                            fitInside: isCarPlaySource || displayArea != .init() || !legacyFiveInch,
+                                            carPlaySource: isCarPlaySource)
                     cachedJPEG = encodeJPEG(frame)
                 }
                 cachedJPEGHeight = targetHeight
@@ -713,21 +715,26 @@ final class YadeaOutput {
             return nil
         }
 
-        /// 铺满目标区域后按取景参数裁切，避免黑边；滑块可微调缩放与上下位置。
+        /// 按取景参数把源画面放进目标区域；滑块可微调缩放与上下位置。
         ///
-        /// 仪表屏可投区是 800×384（≈2.08:1），而 CarPlay 请求的是 800×480（16:9），
-        /// 等比「适配」会在左右各留 80px 黑边（合计占宽 20%），观感很差。
-        /// 这里按「填充」缩放（`max`）后再裁，基准比例就是铺满；缩放滑块在此基础上再放大或缩小，
-        /// 上下偏移滑块决定溢出的高度保留顶部还是底部。
+        /// CarPlay 源请求的是 800×384，legacy 仪表目标是 800×480：旧逻辑按「填充」
+        /// （`max`）放大 1.25 倍再裁，画面整体变大、左右被切。CarPlay 源改走
+        /// fitInside（`min`），100% 时 1:1 完整放入、上下留黑，缩放滑块在此基础上
+        /// 再放大（会裁）或缩小，上下偏移滑块决定画面在余量/溢出中贴顶还是贴底。
+        /// 表盘源不走这条：保持原填充与旧偏移公式，位置与大小不变。
         private func fittedImage(_ source: CIImage, width: Int, height: Int, area: CGRect,
-                                 framing: YadeaFraming, fitInside: Bool) -> CIImage {
+                                 framing: YadeaFraming, fitInside: Bool, carPlaySource: Bool) -> CIImage {
             let w = area.width, h = area.height
             let sx = w / source.extent.width, sy = h / source.extent.height
             let scale = (fitInside ? min(sx, sy) : max(sx, sy)) * framing.scaleFactor
             let scaled = source.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
             let overflowY = scaled.extent.height - h
             // 溢出时按偏移比例分配；缩得比目标框还小时（溢出为负）让它在垂直方向居中。
-            let offsetY = overflowY > 0 ? -overflowY * framing.bias : overflowY / 2
+            // CarPlay 源：余量与溢出统一按 bias 分配（-100 贴顶、100 贴底），滑块在黑边范围内也生效；
+            // 表盘源保持旧公式，避免顺带改变已验证的表盘位置。
+            let offsetY = carPlaySource
+                ? (h - scaled.extent.height) * (1 - framing.bias)
+                : (overflowY > 0 ? -overflowY * framing.bias : overflowY / 2)
             let positioned = scaled.transformed(by: CGAffineTransform(
                 translationX: area.minX + (w - scaled.extent.width) / 2 - scaled.extent.minX,
                 y: CGFloat(height) - area.maxY + offsetY - scaled.extent.minY))
