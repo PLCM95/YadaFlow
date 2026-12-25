@@ -723,6 +723,11 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     private var yadeaKeyFields: [YadeaKeyAction: UITextField] = [:]
     /// 上车自动连接：App 打开后不必再手动点启动。
     private let autoConnectSwitch = UISwitch()
+    /// 自动连接时直接投送骑行表盘（单独投屏），不走 CarPlay 会话。
+    private let autoConnectDashboardSwitch = UISwitch()
+    private var autoConnectDashboard: Bool {
+        UserDefaults.standard.bool(forKey: "autoConnectDashboard")
+    }
     private let yadeaBluetooth = YadeaBLEScanner()
     private var didAutoConnect = false
     private var pendingYadeaAutoStart = false {
@@ -814,9 +819,31 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         guard !didAutoConnect, !standaloneDashboardRunning, hasValidWifiPreset else { return }
         guard (UserDefaults.standard.object(forKey: "autoConnect") as? Bool) ?? true else { return }
         guard !running, !waitingForNetwork, !finishingSessionLog,
-              identity != nil, outputMode.usesInstrumentWiFi else { return }
+              outputMode.usesInstrumentWiFi else { return }
+        if autoConnectDashboard, supportsCarPlayDashboard {
+            // 单独投屏不需要 MFI 身份。仪表热点未就绪时先不启动也不标记
+            // didAutoConnect，回前台（becameActive）后再试，避免弹错误框。
+            if outputMode == .yadea {
+                let target = (yadeaAddressField.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                guard let local = ReceiverConfiguration.wifiIPv4Address(),
+                      !target.isEmpty || PxcConnection.gateway(for: local) != nil else { return }
+            } else if browserAddress == nil {
+                return
+            }
+            log(CWL("上车自动连接：自动投送骑行表盘"))
+            rideDashboardButtonTapped()
+            return
+        }
+        guard identity != nil else { return }
         log(CWL("上车自动连接：已按上次的输出方式自动启动 CarPlay"))
         startAutomatically()
+    }
+
+    @objc private func autoConnectDashboardChanged() {
+        UserDefaults.standard.set(autoConnectDashboardSwitch.isOn, forKey: "autoConnectDashboard")
+        log(autoConnectDashboardSwitch.isOn
+            ? CWL("已开启自动连接投送表盘（不走 CarPlay）")
+            : CWL("已关闭自动连接投送表盘"))
     }
 
     /// 供快捷指令调用：yadaflow://start
@@ -3829,6 +3856,8 @@ extension ReceiverViewController {
 
         autoConnectSwitch.isOn = defaults.object(forKey: "autoConnect") as? Bool ?? true
         autoConnectSwitch.addTarget(self, action: #selector(autoConnectChanged), for: .valueChanged)
+        autoConnectDashboardSwitch.isOn = defaults.bool(forKey: "autoConnectDashboard")
+        autoConnectDashboardSwitch.addTarget(self, action: #selector(autoConnectDashboardChanged), for: .valueChanged)
 
         yadeaScaleSlider.minimumValue = Float(YadeaFraming.scaleRange.lowerBound)
         yadeaScaleSlider.maximumValue = Float(YadeaFraming.scaleRange.upperBound)
@@ -4309,6 +4338,7 @@ extension ReceiverViewController {
                     self.rememberedVehicleName ?? WiFiPresetStore.selected()?.ssid
                 }) { [unowned self] in self.myVehiclesPage() },
                 .control("自动连接", icon: ("bolt.car", .systemBlue), autoConnectSwitch),
+                .control("自动连接投送表盘", icon: ("speedometer", .systemBlue), autoConnectDashboardSwitch),
                 .page(CarWithinLanguage.isEnglish ? "Shortcuts" : "快捷指令", icon: ("link", .systemBlue)) { [unowned self] in
                     self.rideShortcutsSettingsPage()
                 }
@@ -4954,7 +4984,7 @@ extension ReceiverViewController {
         homeOutputModeControl.isEnabled = !locked
         contextBar.isEnabled = !locked
         carPlayDashboardHint.isHidden = !supportsCarPlayDashboard || !carButtonSwitch.isOn
-        rideDashboardButton.isHidden = !running || standaloneDashboardRunning || !supportsCarPlayDashboard
+        rideDashboardButton.isHidden = standaloneDashboardRunning || !supportsCarPlayDashboard
         refreshRideHome()
         rideDashboardButton.isEnabled = !waitingForNetwork
         rideDashboardButton.configuration?.title = running ? CWL("打开骑行表盘") : CWL("投屏骑行表盘")

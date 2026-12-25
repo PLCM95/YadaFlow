@@ -1,0 +1,161 @@
+import Foundation
+import Network
+import UIKit
+
+/// Receives Coda now-playing state over loopback UDP (protocol v1,
+/// see yadaflow-coda-protocol.md). Coda pushes full-state JSON packets to
+/// 127.0.0.1:48271; loopback needs no local-network permission, no App
+/// Group and no shared signing identity. When the Coda state is fresh it
+/// takes priority over Apple Music in the dashboard music card; on timeout
+/// or a bye packet the card falls back to the existing Apple Music source.
+final class CodaMusicReceiver {
+    static let shared = CodaMusicReceiver()
+
+    private struct Packet: Decodable {
+        let magic: String
+        let v: Int
+        let session: String
+        let seq: Int
+        let type: String
+        let trackID: String?
+        let title: String?
+        let artist: String?
+        let album: String?
+        let duration: Double?
+        let elapsed: Double?
+        let rate: Double?
+        let ts: Double?
+        let playing: Bool?
+        let lyric: String?
+        let cover: String?
+    }
+
+    private struct State {
+        var trackID: String
+        var title: String
+        var artist: String
+        var duration: TimeInterval
+        var elapsed: TimeInterval
+        var rate: Double
+        var ts: TimeInterval
+        var playing: Bool
+        var lyric: String?
+        var receivedAt: TimeInterval
+    }
+
+    private let queue = DispatchQueue(label: "coda.music.receiver")
+    private var listener: NWListener?
+    private var session: String?
+    private var lastSeq = 0
+    private var state: State?
+    private var coverCache: (trackID: String, image: UIImage)?
+
+    private init() {}
+
+    /// Idempotent; called from the dashboard render path when a music card
+    /// is on screen. Listener failure (e.g. port taken) leaves the card on
+    /// the Apple Music source and retries on the next call after failure.
+    func startIfNeeded() {
+        queue.async { [weak self] in
+            guard let self, self.listener == nil else { return }
+            let parameters = NWParameters.udp
+            parameters.requiredLocalEndpoint = NWEndpoint.hostPort(
+                host: NWEndpoint.Host("127.0.0.1"), port: 48271)
+            guard let listener = try? NWListener(using: parameters) else { return }
+            listener.newConnectionHandler = { [weak self] connection in
+                self?.receive(on: connection)
+            }
+            listener.stateUpdateHandler = { [weak self] state in
+                if case .failed = state {
+                    self?.queue.async { self?.listener = nil }
+                }
+            }
+            self.listener = listener
+            listener.start(queue: self.queue)
+        }
+    }
+
+    private func receive(on connection: NWConnection) {
+        connection.start(queue: queue)
+        receiveNext(on: connection)
+    }
+
+    private func receiveNext(on connection: NWConnection) {
+        connection.receiveMessage { [weak self] data, _, _, error in
+            guard let self else { return }
+            if let data, !data.isEmpty {
+                self.handle(data)
+            }
+            if error == nil {
+                self.receiveNext(on: connection)
+            } else {
+                connection.cancel()
+            }
+        }
+    }
+
+    private func handle(_ data: Data) {
+        guard let packet = try? JSONDecoder().decode(Packet.self, from: data),
+              packet.magic == "coda-yadaflow", packet.v == 1 else { return }
+        if packet.session != session {
+            // New Coda launch: accept immediately, its seq restarts at 1.
+            session = packet.session
+            lastSeq = 0
+        }
+        guard packet.seq > lastSeq else { return }
+        lastSeq = packet.seq
+        if packet.type == "bye" {
+            state = nil
+            coverCache = nil
+            return
+        }
+        guard packet.type == "state",
+              let trackID = packet.trackID, let title = packet.title else { return }
+        if state?.trackID != trackID {
+            coverCache = nil
+        }
+        if let cover = packet.cover,
+           let coverData = Data(base64Encoded: cover),
+           let image = UIImage(data: coverData) {
+            coverCache = (trackID, image)
+        }
+        state = State(
+            trackID: trackID,
+            title: title,
+            artist: packet.artist ?? packet.album ?? "Coda",
+            duration: Self.sanitized(packet.duration),
+            elapsed: Self.sanitized(packet.elapsed),
+            rate: packet.rate?.isFinite == true ? max(0, packet.rate ?? 0) : 0,
+            ts: packet.ts ?? ProcessInfo.processInfo.systemUptime,
+            playing: packet.playing ?? false,
+            lyric: packet.lyric,
+            receivedAt: ProcessInfo.processInfo.systemUptime
+        )
+    }
+
+    private static func sanitized(_ value: Double?) -> TimeInterval {
+        guard let value, value.isFinite, value > 0 else { return 0 }
+        return min(value, 86_400)
+    }
+
+    /// Fresh Coda snapshot, or nil when stale/absent so the caller falls
+    /// back to Apple Music. Timeout: 8s while playing, 30s while paused
+    /// (a suspended Coda stops heartbeating; paused state lingers longer).
+    func snapshot(isWide: Bool) -> DashboardViewController.MediaSnapshot? {
+        startIfNeeded()
+        return queue.sync {
+            guard let state else { return nil }
+            let now = ProcessInfo.processInfo.systemUptime
+            let timeout: TimeInterval = state.playing ? 8 : 30
+            guard now - state.receivedAt <= timeout else { return nil }
+            var elapsed = state.elapsed + max(0, now - state.ts) * state.rate
+            if state.duration > 0 { elapsed = min(elapsed, state.duration) }
+            let secondary = isWide ? (state.lyric ?? state.artist) : state.artist
+            let artwork = coverCache?.trackID == state.trackID ? coverCache?.image : nil
+            return DashboardViewController.MediaSnapshot(
+                title: state.title, artist: secondary, artwork: artwork,
+                elapsed: elapsed, duration: state.duration,
+                isPlaying: state.playing)
+        }
+    }
+}

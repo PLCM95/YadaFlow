@@ -967,6 +967,11 @@ final class DashboardViewController: UIViewController, CLLocationManagerDelegate
                 : usesMusicWidget()
         }
         guard needsMedia else { return nil }
+        // Coda 推送状态新鲜时优先（回环 UDP，见 CodaMusicReceiver）；
+        // 超时/bye 后回退下面的 Apple Music 数据源，渲染层不变。
+        if let coda = CodaMusicReceiver.shared.snapshot(isWide: instrumentProfile.isWide) {
+            return coda
+        }
         // 避免在缺少媒体库授权或后台未授权状态下访问 systemMusicPlayer 触发系统权限异常
         let status = MPMediaLibrary.authorizationStatus()
         switch status {

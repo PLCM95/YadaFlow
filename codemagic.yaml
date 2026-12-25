@@ -1,0 +1,40 @@
+# Codemagic: unsigned YadaFlow IPA for p12 re-signing.
+# No `triggering:` section on purpose: builds start only manually
+# (Codemagic UI "Start new build" or REST API), never on push.
+# Every build needs sun's explicit confirmation first (shared 250 min/month
+# free quota with Coda).
+
+workflows:
+  unsigned-ipa:
+    name: YadaFlow unsigned IPA (manual)
+    instance_type: mac_mini_m2
+    max_build_duration: 60
+    environment:
+      xcode: 26.6
+      vars:
+        HOMEBREW_NO_AUTO_UPDATE: "1"
+    scripts:
+      - name: Generate project (globs App/*.swift, incl. CodaMusicReceiver)
+        script: |
+          cd ios
+          python3 Tools/generate_project.py
+      - name: Build unsigned Release app
+        script: |
+          cd ios
+          set -o pipefail
+          xcodebuild -project TDSCarKit.xcodeproj -scheme TDSCarKit \
+            -configuration Release -sdk iphoneos CODE_SIGNING_ALLOWED=NO \
+            -derivedDataPath build/source 2>&1 | tee ../xcodebuild.log
+      - name: Package unsigned IPA
+        script: |
+          APP=$(find ios/build/source/Build/Products/Release-iphoneos -maxdepth 1 -name "*.app" | head -1)
+          test -n "$APP"
+          mkdir -p build/Payload
+          cp -R "$APP" build/Payload/
+          cd build && zip -qry YadaFlow-unsigned.ipa Payload && cd ..
+          shasum -a 256 build/YadaFlow-unsigned.ipa > build/YadaFlow-unsigned.ipa.sha256
+          ls -lh build/YadaFlow-unsigned.ipa
+    artifacts:
+      - build/YadaFlow-unsigned.ipa
+      - build/YadaFlow-unsigned.ipa.sha256
+      - xcodebuild.log
