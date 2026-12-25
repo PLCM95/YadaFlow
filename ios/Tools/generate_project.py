@@ -46,6 +46,7 @@ refs.append(privacy_group)
 resource_builds.append(add('privacy-build', f'isa = PBXBuildFile; fileRef = {privacy_group};'))
 for license_path in ['App/KCP-LICENSE.txt', 'App/ANTBMS-LICENSE.txt', 'App/YANYANG-BMS-LICENSE.txt',
                      'App/DL-BMS-LICENSE.txt', 'App/Saira-OFL.txt', 'App/Orbitron-OFL.txt',
+                     'App/chakrapetch-OFL.txt', 'App/michroma-OFL.txt', 'App/zcoolqingkehuangyou-OFL.txt',
                      'Sources/CTDSCarKitCrypto/Vendor/micro-ecc/LICENSE.txt']:
     license_ref = add('ref:'+license_path, f'isa = PBXFileReference; lastKnownFileType = text; path = {q(license_path)}; sourceTree = "<group>";')
     refs.append(license_ref)
@@ -54,10 +55,16 @@ receiver_path = 'App/Localization/Receiver.en.html'
 receiver_ref = add('ref:'+receiver_path, f'isa = PBXFileReference; lastKnownFileType = text.html; path = {q(receiver_path)}; sourceTree = "<group>";')
 refs.append(receiver_ref)
 resource_builds.append(add('build:'+receiver_path, f'isa = PBXBuildFile; fileRef = {receiver_ref};'))
+# Home dashboard preview images. Must stay a folder reference: the app loads
+# them via Bundle.main.path(forResource:ofType:inDirectory: "HomeDashboards"),
+# which only works if the directory itself is copied into the bundle.
+home_dashboards = add('home-dashboards', 'isa = PBXFileReference; lastKnownFileType = folder; path = App/HomeDashboards; sourceTree = "<group>";')
+refs.append(home_dashboards)
+resource_builds.append(add('home-dashboards-build', f'isa = PBXBuildFile; fileRef = {home_dashboards};'))
 # Shared supporter snapshot and offline payment codes.
 for path in sorted(root.glob('App/Support/*')):
     relative = str(path.relative_to(root))
-    filetype = 'text.json' if path.suffix == '.json' else 'image.png'
+    filetype = {'.json': 'text.json', '.jpg': 'image.jpeg', '.jpeg': 'image.jpeg'}.get(path.suffix, 'image.png')
     ref = add('ref:'+relative, f'isa = PBXFileReference; lastKnownFileType = {filetype}; path = {q(relative)}; sourceTree = "<group>";')
     refs.append(ref)
     resource_builds.append(add('build:'+relative, f'isa = PBXBuildFile; fileRef = {ref};'))

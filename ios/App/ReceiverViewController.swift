@@ -721,13 +721,32 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         return .field(action.title, field, placeholder: CWL("如 1A 01"))
     }
     private var yadeaKeyFields: [YadeaKeyAction: UITextField] = [:]
-    /// 上车自动连接：App 打开后不必再手动点启动。
+    /// 自动连接 CarPlay：App 打开后不必再手动点启动。与自动投送表盘互相独立，
+    /// 两个开关各管一条路，开哪个自动连哪个。
     private let autoConnectSwitch = UISwitch()
-    /// 自动连接时直接投送骑行表盘（单独投屏），不走 CarPlay 会话。
+    private var autoConnectCarPlay: Bool {
+        (UserDefaults.standard.object(forKey: "autoConnect") as? Bool) ?? true
+    }
+    /// 自动投送骑行表盘（单独投屏），不走 CarPlay 会话，也不要求 MFI 身份。
+    /// 只在已连上预设仪表 Wi-Fi（网关比对通过）时才启动，没连上什么都不做：
+    /// 不等待、不蓝牙唤醒、不重试，靠下一次触发（回前台 / Wi-Fi 变化）再检查。
     private let autoConnectDashboardSwitch = UISwitch()
     private var autoConnectDashboard: Bool {
         UserDefaults.standard.bool(forKey: "autoConnectDashboard")
     }
+    /// 自动投送表盘的异步网关检查代次：每次新检查、关开关、手动操作都递增，
+    /// 旧检查回来时对不上代次就放弃，避免幽灵连接。
+    private var autoDashboardCheckGeneration = 0
+    /// 手动退出表盘（或自动连接确认超时）后，本 Wi-Fi 会话内抑制自动投送，
+    /// 免得切后台再回来又自动弹出。键是当前 Wi-Fi 的网关（本包取不到 SSID，
+    /// 网关比对与严格检查同一套；用网关不用本机 IP，DHCP 换地址不失效）。
+    /// Wi-Fi 断开/换网关、重拨开关、手动点投屏时清除。
+    private var suppressedAutoDashboardGateway: String?
+    /// 自动路径延迟 present：先启动仪表握手，displayConfig 确认后才弹界面，
+    /// 连接失败就静默收尾，不再弹一下又关。手动路径保持立即 present。
+    private var pendingAutoDashboardPresentation = false
+    private var autoDashboardConfirmed = false
+    private var autoDashboardConfirmTimeout: DispatchWorkItem?
     private let yadeaBluetooth = YadeaBLEScanner()
     private var didAutoConnect = false
     private var pendingYadeaAutoStart = false {
@@ -775,14 +794,14 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         reloadVisibleSettings()
     }
     private func refreshRememberedState() {
-        let auto = (UserDefaults.standard.object(forKey: "autoConnect") as? Bool) ?? true
+        let auto = autoConnectCarPlay || autoConnectDashboard
         guard let name = rememberedVehicleName else {
             rememberedBar.isHidden = true
             return
         }
         rememberedBar.isHidden = false
         rememberedTitle.text = CWL("已记住 {1} · {2}", [name, auto ? CWL("开机自动连接") : CWL("仅手动启动")])
-        rememberedDetail.text = auto ? CWL("iPhone 加入仪表 Wi-Fi 后自动启动")
+        rememberedDetail.text = auto ? CWL("iPhone 加入仪表 Wi-Fi 后按开关自动启动")
             : CWL("自动连接已关闭，需要手动点启动")
     }
     private func updateYadeaStatus(_ message: String) {
@@ -809,41 +828,123 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         if !autoConnectSwitch.isOn { yadeaBluetooth.stop() }
         refreshRememberedState()
         reloadVisibleSettings()
-        log(autoConnectSwitch.isOn ? CWL("已开启开机自动连接") : CWL("已关闭开机自动连接"))
+        log(autoConnectSwitch.isOn ? CWL("已开启自动连接 CarPlay") : CWL("已关闭自动连接 CarPlay"))
+        // 拨开开关立即尝试一次，不必等下次打开 App。只管 CarPlay 这条路，
+        // 不影响自动投送表盘开关。
+        if autoConnectSwitch.isOn { attemptAutoCarPlay(force: true) }
     }
 
     @objc private func openRememberedSettings() { showHomePage(myVehiclesPage()) }
 
-    /// 冷启动后自动开始：只对仪表类输出生效，且每次启动只自动尝试一次。
+    /// 通用触发（打开 App / 回前台 / Wi-Fi 路径变化）：两个开关独立，
+    /// 自动投送表盘开着就先严格检查预设 Wi-Fi，连上了直接投表盘；
+    /// 没连上则什么都不做，若自动连接 CarPlay 也开着，再走 CarPlay 的
+    /// 蓝牙唤醒 + 等待（原版行为）。都开时谁先就绪谁先连。
     private func autoConnectIfNeeded() {
-        guard !didAutoConnect, !standaloneDashboardRunning, hasValidWifiPreset else { return }
-        guard (UserDefaults.standard.object(forKey: "autoConnect") as? Bool) ?? true else { return }
-        guard !running, !waitingForNetwork, !finishingSessionLog,
-              outputMode.usesInstrumentWiFi else { return }
         if autoConnectDashboard, supportsCarPlayDashboard {
-            // 单独投屏不需要 MFI 身份。仪表热点未就绪时先不启动也不标记
-            // didAutoConnect，回前台（becameActive）后再试，避免弹错误框。
-            if outputMode == .yadea {
-                let target = (yadeaAddressField.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                guard let local = ReceiverConfiguration.wifiIPv4Address(),
-                      !target.isEmpty || PxcConnection.gateway(for: local) != nil else { return }
-            } else if browserAddress == nil {
-                return
-            }
-            log(CWL("上车自动连接：自动投送骑行表盘"))
-            rideDashboardButtonTapped()
+            attemptAutoDashboard(force: false, thenCarPlayFallback: true)
+        } else if autoConnectCarPlay {
+            attemptAutoCarPlay(force: false)
+        }
+    }
+
+    /// 自动连接 CarPlay（原版路径）：要求 MFI 身份，蓝牙唤醒 + 等待仪表 Wi-Fi。
+    /// force 为拨开开关时用，绕过本前台周期已尝试标记。
+    private func attemptAutoCarPlay(force: Bool) {
+        guard autoConnectCarPlay, hasValidWifiPreset,
+              !standaloneDashboardRunning, !running, !waitingForNetwork,
+              !pendingYadeaAutoStart, !finishingSessionLog,
+              outputMode.usesInstrumentWiFi else { return }
+        guard force || !didAutoConnect else { return }
+        guard identity != nil else {
+            if force { log(CWL("自动连接 CarPlay：尚未载入 MFI 身份，无法自动启动")) }
             return
         }
-        guard identity != nil else { return }
         log(CWL("上车自动连接：已按上次的输出方式自动启动 CarPlay"))
         startAutomatically()
     }
 
+    /// 自动投送骑行表盘：先严格检查是否已连上预设仪表 Wi-Fi
+    /// （readyYadeaWiFiAddress 网关比对；本包取不到当前 SSID，见
+    /// TDSWiFiNameDetection），没连上直接放弃——不等待、不唤醒、不弹框，
+    /// 也不标记已尝试，后续触发还能生效。检查是异步的，回来后复核
+    /// 代次与全部状态，任一变化就放弃。
+    private func attemptAutoDashboard(force: Bool, thenCarPlayFallback: Bool) {
+        // 手动退出抑制：本 Wi-Fi 会话内不自动投表盘；网关变了（断开重连/
+        // 换网络）抑制自动失效。双开关都开时被抑制则穿透到 CarPlay 自动
+        // 连接，两个开关独立，手动关表盘不等于拒绝 CarPlay。
+        if let suppressed = suppressedAutoDashboardGateway {
+            if currentWiFiGateway() == suppressed {
+                if thenCarPlayFallback { attemptAutoCarPlay(force: false) }
+                return
+            }
+            suppressedAutoDashboardGateway = nil
+        }
+        guard autoConnectDashboard, supportsCarPlayDashboard, hasValidWifiPreset,
+              !standaloneDashboardRunning, !running, !waitingForNetwork,
+              !pendingYadeaAutoStart, !finishingSessionLog,
+              rideDashboard == nil, presentedViewController == nil,
+              force || !didAutoConnect else {
+            if thenCarPlayFallback { attemptAutoCarPlay(force: false) }
+            return
+        }
+        autoDashboardCheckGeneration += 1
+        let generation = autoDashboardCheckGeneration
+        let ssidSnapshot = ssidField.text
+        let addressSnapshot = yadeaAddressField.text
+        let modeSnapshot = outputMode
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let readyAddress: String?
+            if modeSnapshot == .yadea {
+                readyAddress = await self.readyYadeaWiFiAddress()
+            } else {
+                readyAddress = self.browserAddress
+            }
+            // 只认最后一次检查；期间关开关 / 手动操作 / 切后台都会让代次失效。
+            guard generation == self.autoDashboardCheckGeneration else { return }
+            guard self.autoConnectDashboard, self.supportsCarPlayDashboard,
+                  self.hasValidWifiPreset, self.outputMode == modeSnapshot,
+                  self.ssidField.text == ssidSnapshot,
+                  self.yadeaAddressField.text == addressSnapshot,
+                  !self.standaloneDashboardRunning, !self.running,
+                  !self.waitingForNetwork, !self.pendingYadeaAutoStart,
+                  !self.finishingSessionLog, self.rideDashboard == nil,
+                  self.presentedViewController == nil,
+                  force || !self.didAutoConnect,
+                  UIApplication.shared.applicationState == .active else { return }
+            guard let readyAddress,
+                  modeSnapshot != .yadea
+                    || ReceiverConfiguration.wifiIPv4Address() == readyAddress else {
+                self.log(CWL("自动投送表盘：未连上预设仪表 Wi-Fi，不自动连接"))
+                if thenCarPlayFallback { self.attemptAutoCarPlay(force: false) }
+                return
+            }
+            self.log(CWL("上车自动连接：自动投送骑行表盘"))
+            self.didAutoConnect = true
+            self.pendingYadeaAutoStart = false
+            self.startStandaloneRideDashboard(auto: true)
+        }
+    }
+
+    private func currentWiFiGateway() -> String? {
+        ReceiverConfiguration.wifiIPv4Address().flatMap { PxcConnection.gateway(for: $0) }
+    }
+
     @objc private func autoConnectDashboardChanged() {
         UserDefaults.standard.set(autoConnectDashboardSwitch.isOn, forKey: "autoConnectDashboard")
+        // 重拨开关视为重新表态，手动退出抑制清除。
+        suppressedAutoDashboardGateway = nil
+        // 关开关立即作废在途检查；开开关立即检查一次，不必等下次打开 App。
+        autoDashboardCheckGeneration += 1
+        refreshRememberedState()
+        reloadVisibleSettings()
         log(autoConnectDashboardSwitch.isOn
-            ? CWL("已开启自动连接投送表盘（不走 CarPlay）")
-            : CWL("已关闭自动连接投送表盘"))
+            ? CWL("已开启自动投送表盘（不走 CarPlay，连上预设 Wi-Fi 才启动）")
+            : CWL("已关闭自动投送表盘"))
+        if autoConnectDashboardSwitch.isOn {
+            attemptAutoDashboard(force: true, thenCarPlayFallback: false)
+        }
     }
 
     /// 供快捷指令调用：yadaflow://start
@@ -1556,10 +1657,20 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             self.yadeaSizeStatus.text = "仪表协商：\(display.summary) · JPEG"
             self.rideDashboard?.setInstrumentProfile(self.activeYadeaProfile ?? self.selectedYadeaProfile)
             self.rideDashboard?.notifyInstrumentConnected()
+            if self.pendingAutoDashboardPresentation {
+                self.autoDashboardConfirmed = true
+                self.presentPendingAutoDashboardIfPossible()
+            }
         }
         receiver.onYadeaConnectionLost = { [weak self] in
             guard let self, self.outputMode == .yadea else { return }
             if self.standaloneDashboardRunning {
+                if self.pendingAutoDashboardPresentation {
+                    // 自动路径确认前就断开：界面没弹过，抑制本 Wi-Fi
+                    // 会话的自动重试，避免路径变化反复静默尝试。
+                    self.suppressedAutoDashboardGateway = self.currentWiFiGateway()
+                    self.log(CWL("自动投送表盘：仪表连接未确认，本次不自动重试"))
+                }
                 self.closeRideDashboard()
                 self.statusLabel.text = CWL("仪表连接已断开，骑行表盘已停止")
                 return
@@ -1575,18 +1686,24 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             self.scheduleYadeaWiFiRetry()
         }
         receiver.onYadeaNetworkReady = { [weak self] ssid, address in
-            guard let self, self.running, self.outputMode == .yadea,
+            // CarPlay 与单独投屏成功都学习网关，自动投送表盘的严格检查靠它
+            // 判断是否连上预设 Wi-Fi。单独投屏回调不带 SSID，用当前预设名。
+            guard let self, self.running || self.standaloneDashboardRunning,
+                  self.outputMode == .yadea,
                   ReceiverConfiguration.wifiIPv4Address() == address,
                   let gateway = PxcConnection.gateway(for: address) else { return }
+            let name = ssid.trimmingCharacters(in: .whitespacesAndNewlines)
+            let key = name.isEmpty ? (WiFiPresetStore.selected()?.ssid ?? "") : name
+            guard !key.isEmpty else { return }
             let defaults = UserDefaults.standard
             var gateways = defaults.dictionary(forKey: Self.yadeaWiFiGatewaysKey) ?? [:]
-            gateways[ssid.trimmingCharacters(in: .whitespacesAndNewlines)] = gateway
+            gateways[key] = gateway
             defaults.set(gateways, forKey: Self.yadeaWiFiGatewaysKey)
         }
         receiver.onYadeaDashboardExit = { [weak self] in
             guard let self, self.rideDashboard != nil else { return }
             self.log("车把按键关闭运动表盘")
-            self.closeRideDashboard()
+            self.closeRideDashboard(manual: true)
         }
         receiver.onYadeaDashboardToggleTheme = { [weak self] in
             guard let self, let dashboard = self.rideDashboard else { return }
@@ -1673,8 +1790,16 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         receiver.onFailure = { [weak self] in
             guard let self else { return }
             if self.standaloneDashboardRunning {
-                self.closeRideDashboard { [weak self] in
-                    self?.showDashboardStartError(CWL("表盘推流失败。"))
+                if self.pendingAutoDashboardPresentation {
+                    // 自动路径还没弹界面就失败：静默收尾并抑制本 Wi-Fi
+                    // 会话的自动重试，不弹框、不闪界面。
+                    self.suppressedAutoDashboardGateway = self.currentWiFiGateway()
+                    self.log(CWL("自动投送表盘：仪表连接失败，本次不自动重试"))
+                    self.closeRideDashboard()
+                } else {
+                    self.closeRideDashboard { [weak self] in
+                        self?.showDashboardStartError(CWL("表盘推流失败。"))
+                    }
                 }
             } else {
                 self.stop()
@@ -1726,8 +1851,16 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         #endif
         wifiPathMonitor.pathUpdateHandler = { [weak self] _ in
             DispatchQueue.main.async {
-                self?.refreshNetworkAddresses()
-                self?.resumePendingYadeaAutoStart()
+                guard let self else { return }
+                if let suppressed = self.suppressedAutoDashboardGateway,
+                   self.currentWiFiGateway() != suppressed {
+                    self.suppressedAutoDashboardGateway = nil
+                }
+                self.refreshNetworkAddresses()
+                self.resumePendingYadeaAutoStart()
+                // App 先开、之后连上仪表热点时靠这里复检自动投送表盘；
+                // 没连预设 Wi-Fi 时检查直接放弃，不等待不弹框。
+                self.autoConnectIfNeeded()
             }
         }
         wifiPathMonitor.start(queue: DispatchQueue(label: "CarWithin.wifiPath"))
@@ -2523,6 +2656,9 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     }
 
     @objc private func rideDashboardButtonTapped() {
+        autoDashboardCheckGeneration += 1
+        // 手动点投屏是明确表态，清除手动退出抑制。
+        suppressedAutoDashboardGateway = nil
         if running {
             openRideDashboard()
             return
@@ -2530,7 +2666,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         guard !waitingForNetwork, !standaloneDashboardRunning else { return }
         didAutoConnect = true
         pendingYadeaAutoStart = false
-        startStandaloneRideDashboard()
+        startStandaloneRideDashboard(auto: false)
     }
 
     private func openRideDashboard() {
@@ -2560,7 +2696,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
                 self?.receiver.displayYadeaDashboard(image, nativeLayout: nativeLayout, validUntil: deadline)
             },
             onStop: { [weak self] in
-                self?.closeRideDashboard()
+                self?.closeRideDashboard(manual: true)
             }
         )
         rideDashboard = dashboard
@@ -2569,7 +2705,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         present(dashboard, animated: true)
     }
 
-    private func startStandaloneRideDashboard() {
+    private func startStandaloneRideDashboard(auto: Bool) {
         guard rideDashboard == nil, presentedViewController == nil, !finishingSessionLog else { return }
         let usesBrowser = outputMode == .browser
         if outputMode == .yadea {
@@ -2631,12 +2767,43 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
                 }
             },
             onStop: { [weak self] in
-                self?.closeRideDashboard()
+                self?.closeRideDashboard(manual: true)
             }
         )
         rideDashboard = dashboard
         dashboard.modalPresentationStyle = .fullScreen
         dashboard.updateStatus(usesBrowser ? (browserURL ?? "") : "骑行表盘运行中 · 点按预览或返回退出")
+        if auto, !usesBrowser {
+            // 自动路径先确认仪表连接再弹界面：握手不依赖表盘帧，
+            // displayConfig 回调（协商成功或无回应 fallback）即确认。
+            // TCP 连接失败走 onYadeaConnectionLost 静默关闭，界面不闪。
+            // 总超时覆盖 TCP 4 秒 + 协商 fallback 4 秒的合法最坏路径。
+            pendingAutoDashboardPresentation = true
+            autoDashboardConfirmed = false
+            let timeout = DispatchWorkItem { [weak self] in
+                guard let self, self.pendingAutoDashboardPresentation,
+                      !self.autoDashboardConfirmed else { return }
+                self.suppressedAutoDashboardGateway = self.currentWiFiGateway()
+                self.log(CWL("自动投送表盘：仪表连接确认超时，本次不自动重试"))
+                self.closeRideDashboard()
+            }
+            autoDashboardConfirmTimeout = timeout
+            DispatchQueue.main.asyncAfter(deadline: .now() + 10, execute: timeout)
+        } else {
+            present(dashboard, animated: true)
+        }
+    }
+
+    /// 自动表盘已确认连接且 App 在前台、界面可弹时才 present。
+    private func presentPendingAutoDashboardIfPossible() {
+        guard pendingAutoDashboardPresentation, autoDashboardConfirmed,
+              standaloneDashboardRunning, let dashboard = rideDashboard,
+              presentedViewController == nil, view.window != nil,
+              UIApplication.shared.applicationState == .active else { return }
+        pendingAutoDashboardPresentation = false
+        autoDashboardConfirmed = false
+        autoDashboardConfirmTimeout?.cancel()
+        autoDashboardConfirmTimeout = nil
         present(dashboard, animated: true)
     }
 
@@ -2644,7 +2811,18 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         alert(CWL("连接异常"), message)
     }
 
-    private func closeRideDashboard(completion: (() -> Void)? = nil) {
+    private func closeRideDashboard(manual: Bool = false, completion: (() -> Void)? = nil) {
+        autoDashboardCheckGeneration += 1
+        // 手动退出单独投屏：本 Wi-Fi 会话内抑制自动投送，切后台回来
+        // 不再自动弹。CarPlay 中的表盘（非 standalone）不设抑制。
+        // 连接丢失/推流失败等非手动关闭不设，保留自动恢复。
+        if manual, standaloneDashboardRunning {
+            suppressedAutoDashboardGateway = currentWiFiGateway()
+        }
+        autoDashboardConfirmTimeout?.cancel()
+        autoDashboardConfirmTimeout = nil
+        pendingAutoDashboardPresentation = false
+        autoDashboardConfirmed = false
         guard let rideDashboard else { return }
         rideDashboard.endProjectionSession()
         receiver.displayYadeaDashboard(nil)
@@ -2654,15 +2832,21 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             refreshYadeaSizeLabel()
             receiver.stop()
         }
-        rideDashboard.dismiss(animated: UIApplication.shared.applicationState == .active, completion: completion)
+        if rideDashboard.presentingViewController != nil {
+            rideDashboard.dismiss(animated: UIApplication.shared.applicationState == .active, completion: completion)
+        } else {
+            // 自动路径确认前关闭：界面从未 present，dismiss 不会回调。
+            completion?()
+        }
         self.rideDashboard = nil
         refreshHomeReadinessUI()
     }
 
     @objc private func startButtonTapped() {
+        autoDashboardCheckGeneration += 1
         didAutoConnect = true
         if standaloneDashboardRunning {
-            closeRideDashboard()
+            closeRideDashboard(manual: true)
             return
         }
         pendingYadeaAutoStart = false
@@ -3085,10 +3269,12 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     @objc private func becameActive() {
         // Restore system appearance even when idle after a background trait change.
         applyAppearance()
+        // 自动表盘在后台期间已确认连接的，回前台再弹界面。
+        presentPendingAutoDashboardIfPossible()
         refreshNetworkAddresses()
         if pendingYadeaAutoStart {
             yadeaBluetooth.reconnect()
-        } else if outputMode == .yadea {
+        } else {
             autoConnectIfNeeded()
         }
         resumePendingYadeaAutoStart()
@@ -3297,6 +3483,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         }
     }
     @objc private func backgrounded() {
+        autoDashboardCheckGeneration += 1
         if outputMode == .yadea, !standaloneDashboardRunning { didAutoConnect = false }
         yadeaBluetooth.stop()
         receiverBrowser.stop()
@@ -4337,8 +4524,8 @@ extension ReceiverViewController {
                 .page("我的车辆", icon: ("car.fill", .systemBlue), detail: { [unowned self] in
                     self.rememberedVehicleName ?? WiFiPresetStore.selected()?.ssid
                 }) { [unowned self] in self.myVehiclesPage() },
-                .control("自动连接", icon: ("bolt.car", .systemBlue), autoConnectSwitch),
-                .control("自动连接投送表盘", icon: ("speedometer", .systemBlue), autoConnectDashboardSwitch),
+                .control("自动连接 CarPlay", icon: ("bolt.car", .systemBlue), autoConnectSwitch),
+                .control("自动投送表盘", icon: ("speedometer", .systemBlue), autoConnectDashboardSwitch),
                 .page(CarWithinLanguage.isEnglish ? "Shortcuts" : "快捷指令", icon: ("link", .systemBlue)) { [unowned self] in
                     self.rideShortcutsSettingsPage()
                 }
@@ -4537,13 +4724,13 @@ extension ReceiverViewController {
         let text = UIStackView(arrangedSubviews: [title, detail])
         text.axis = .vertical; text.spacing = 2
         let dot = UIView()
-        dot.backgroundColor = rememberedVehicleName == nil ? .tertiaryLabel : ((UserDefaults.standard.object(forKey: "autoConnect") as? Bool) ?? true ? .systemGreen : .tertiaryLabel)
+        dot.backgroundColor = rememberedVehicleName == nil ? .tertiaryLabel : ((autoConnectCarPlay || autoConnectDashboard) ? .systemGreen : .tertiaryLabel)
         dot.layer.cornerRadius = 3
         dot.widthAnchor.constraint(equalToConstant: 6).isActive = true
         dot.heightAnchor.constraint(equalToConstant: 6).isActive = true
         dot.setContentHuggingPriority(.required, for: .horizontal)
         let note = UILabel()
-        let auto = (UserDefaults.standard.object(forKey: "autoConnect") as? Bool) ?? true
+        let auto = autoConnectCarPlay || autoConnectDashboard
         if let name = rememberedVehicleName {
             note.text = CWL("已记住 {1} · {2}", [name, auto ? CWL("开机自动连接") : CWL("仅手动启动")])
         } else {
@@ -4896,7 +5083,12 @@ extension ReceiverViewController {
         brandStack.axis = .horizontal
         brandStack.alignment = .center
         brandStack.spacing = 8
-        navigationItem.leftBarButtonItem = UIBarButtonItem(customView: brandStack)
+        let brandItem = UIBarButtonItem(customView: brandStack)
+        // iOS 26 SDK builds get a system Liquid Glass platter behind bar items,
+        // which inflates/washes out the brand area and status pill vs. the
+        // original look. Opt these two items out; deployment target is iOS 16.
+        if #available(iOS 26.0, *) { brandItem.hidesSharedBackground = true }
+        navigationItem.leftBarButtonItem = brandItem
 
         navStatusDot.translatesAutoresizingMaskIntoConstraints = false
         navStatusDot.layer.cornerRadius = 3
@@ -4920,7 +5112,9 @@ extension ReceiverViewController {
             pillStack.leadingAnchor.constraint(equalTo: navStatusPill.leadingAnchor, constant: 10),
             pillStack.trailingAnchor.constraint(equalTo: navStatusPill.trailingAnchor, constant: -10)
         ])
-        navigationItem.rightBarButtonItem = UIBarButtonItem(customView: navStatusPill)
+        let statusItem = UIBarButtonItem(customView: navStatusPill)
+        if #available(iOS 26.0, *) { statusItem.hidesSharedBackground = true }
+        navigationItem.rightBarButtonItem = statusItem
     }
 
     private func makeHomeSectionHeader(_ text: String) -> UILabel {
