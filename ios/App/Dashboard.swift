@@ -657,6 +657,7 @@ final class DashboardViewController: UIViewController, CLLocationManagerDelegate
     private var projectionStatus = "正在准备仪表投屏"
     private var frameTimer: Timer?
     private var renderThrottled = false
+    private var renderThrottledSince: TimeInterval = 0
     private var lastThrottledRenderUptime: TimeInterval = 0
     private var lastPreviewUpdateUptime: TimeInterval = 0
     private var tripStartedAt: TimeInterval?
@@ -751,13 +752,10 @@ final class DashboardViewController: UIViewController, CLLocationManagerDelegate
         case .light: isLight = true
         case .dark: isLight = false
         case .auto:
-            if (style == .track || style == .navFirst), let coordinate = trackSolarLocation {
-                isLight = TrackDaylight.isDaylight(at: Date(), latitude: coordinate.latitude, longitude: coordinate.longitude)
-            } else {
-                isLight = isViewLoaded
-                    ? (traitCollection.userInterfaceStyle == .light)
-                    : systemIsLightProvider()
-            }
+            // sun 定版：F1/领航 auto 真跟随系统深色，不再按 GPS 太阳判定。
+            isLight = isViewLoaded
+                ? (traitCollection.userInterfaceStyle == .light)
+                : systemIsLightProvider()
         }
         return isLight ? .light : .dark
     }
@@ -943,12 +941,15 @@ final class DashboardViewController: UIViewController, CLLocationManagerDelegate
         let isPlaying: Bool
         var sourceName: String = "Apple Music"
         var lyric: String? = nil
-        /// 音乐卡副文本：有歌词行显示歌词，无歌词回退歌手。
-        /// 各样式（M Power 大/小卡、领航、F1）共用，避免逐卡漏接。
-        var displaySecondary: String {
+        /// 音乐卡主文本（同 Coda 锁屏歌词）：有歌词行显示歌词，
+        /// 没歌词/间奏回歌名。各样式（M Power 大/小卡、领航、F1）
+        /// 共用，避免逐卡漏接。F1 的歌词开关在渲染处门控。
+        var displayPrimary: String {
             if let lyric, !lyric.isEmpty { return lyric }
-            return artist
+            return title
         }
+        /// 音乐卡副文本：始终歌手，不再被歌词顶替。
+        var displaySecondary: String { artist }
         var cacheKey: String {
             let safeElapsed = elapsed.isFinite ? Int(max(0, min(elapsed, 86_400))) : 0
             let safeDuration = duration.isFinite ? Int(max(0, min(duration, 86_400))) : 0
@@ -981,11 +982,38 @@ final class DashboardViewController: UIViewController, CLLocationManagerDelegate
                 : usesMusicWidget()
         }
         guard needsMedia else { return nil }
-        // Coda 推送状态新鲜时优先（回环 UDP，见 CodaMusicReceiver）；
-        // 超时/bye 后回退下面的 Apple Music 数据源，渲染层不变。
-        if let coda = CodaMusicReceiver.shared.snapshot(isWide: instrumentProfile.isWide) {
+        // 来源锁定（sun 定版）：用哪个显示哪个，不自动切。Coda 播放中
+        // 锁定 Coda；暂停也保持 Coda，不因心跳停止过期切走；bye 后
+        // 卡片框保留、内容为空，不显示 Apple Music。只有 Apple Music
+        // 实际在播且 Coda 没在播时才接管锁定（见 CodaMusicReceiver）。
+        let receiver = CodaMusicReceiver.shared
+        if receiver.codaFreshPlaying,
+           case .coda(let coda) = receiver.cardDecision(isWide: instrumentProfile.isWide) {
             return coda
         }
+        // 只查播放状态（不取封面/歌词），避免每帧给主线程加负载；
+        // 真要显示 Apple 时才构造完整快照。
+        if appleMusicIsPlaying() {
+            receiver.noteApplePlaying()
+            return appleMusicSnapshot()
+        }
+        switch receiver.cardDecision(isWide: instrumentProfile.isWide) {
+        case .coda(let coda):
+            return coda
+        case .empty:
+            return nil
+        case .appleAllowed:
+            return appleMusicSnapshot()
+        }
+    }
+
+    private func appleMusicIsPlaying() -> Bool {
+        guard MPMediaLibrary.authorizationStatus() == .authorized else { return false }
+        let player = MPMusicPlayerController.systemMusicPlayer
+        return player.playbackState == .playing && player.nowPlayingItem != nil
+    }
+
+    private func appleMusicSnapshot() -> MediaSnapshot? {
         // 避免在缺少媒体库授权或后台未授权状态下访问 systemMusicPlayer 触发系统权限异常
         let status = MPMediaLibrary.authorizationStatus()
         switch status {
@@ -1189,7 +1217,11 @@ final class DashboardViewController: UIViewController, CLLocationManagerDelegate
     /// 换滑动流畅，停手后下一帧即恢复 10 FPS。
     func setRenderThrottled(_ throttled: Bool) {
         renderThrottled = throttled
-        if !throttled { lastRenderKey = nil; renderFrame() }
+        if throttled {
+            renderThrottledSince = ProcessInfo.processInfo.systemUptime
+        } else {
+            lastRenderKey = nil; renderFrame()
+        }
     }
 
     func beginProjectionRendering() {
@@ -1624,8 +1656,14 @@ final class DashboardViewController: UIViewController, CLLocationManagerDelegate
         guard !isStopped, frameTimer != nil, let tripStartedAt else { return }
         if renderThrottled {
             let uptime = ProcessInfo.processInfo.systemUptime
-            guard uptime - lastThrottledRenderUptime >= 0.5 else { return }
-            lastThrottledRenderUptime = uptime
+            // Safety expiry: if a scroll-end callback is ever missed,
+            // throttling must not stick and starve the instrument.
+            if uptime - renderThrottledSince > 3 {
+                renderThrottled = false
+            } else {
+                guard uptime - lastThrottledRenderUptime >= 0.5 else { return }
+                lastThrottledRenderUptime = uptime
+            }
         }
         let now = Date()
         // Take a single snapshot so speed, turn instructions and the map expire together.
@@ -2746,8 +2784,8 @@ final class DashboardViewController: UIViewController, CLLocationManagerDelegate
         let coverRect = CGRect(x: coverCenter - 64, y: rect.minY + 18, width: 128, height: 128)
         drawMusicArtwork(in: g, rect: coverRect, cornerRadius: 14, artwork: media?.artwork, palette: palette)
 
-        let title = media?.title ?? "等待 Apple Music"
-        let artist = media?.displaySecondary ?? "仅支持 Apple Music 同步"
+        let title = media?.displayPrimary ?? "暂无播放"
+        let artist = media?.displaySecondary ?? ""
         drawTruncated(title, in: CGRect(x: rect.minX + 16, y: rect.minY + 158, width: rect.width - 32, height: 20),
                       font: roundedFont(size: 15, weight: .bold), color: palette.paper, alignment: .center)
         drawTruncated(artist, in: CGRect(x: rect.minX + 16, y: rect.minY + 180, width: rect.width - 32, height: 16),
@@ -2831,8 +2869,8 @@ final class DashboardViewController: UIViewController, CLLocationManagerDelegate
             let tx = rect.minX + artW + 12
             let tw = safeRight - tx - (notched ? 0 : 12)
             let lowerWidth = rect.maxX - tx - 12
-            let title = media?.title ?? "等待播放"
-            let artist = media?.displaySecondary ?? "仅支持 Apple Music"
+            let title = media?.displayPrimary ?? "等待播放"
+            let artist = media?.displaySecondary ?? ""
             let timeStr = media != nil ? "\(Self.formatMediaTime(media!.elapsed)) / \(Self.formatMediaTime(media!.duration))" : "00:00 / 00:00"
             Self.drawTruncated(title, in: CGRect(x: tx, y: rect.minY + 18, width: tw, height: 22),
                                font: Self.roundedFont(size: 16, weight: .bold), color: palette.paper)

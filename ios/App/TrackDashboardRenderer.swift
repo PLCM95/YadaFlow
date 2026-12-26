@@ -1650,7 +1650,7 @@ final class TrackDashboardRenderer {
         guard let media else {
             if !glow {
                 text("未在播放", x: px, baseline: card.minY + 40, font: zh(18, weight: .semibold), color: palette.secondary)
-                text("在 Apple Music 播放后", x: px, baseline: card.minY + 80, font: zh(15, weight: .semibold), color: palette.dim)
+                text("播放后这里显示", x: px, baseline: card.minY + 80, font: zh(15, weight: .semibold), color: palette.dim)
                 text("这里显示歌曲与封面", x: px, baseline: card.minY + 104, font: zh(15, weight: .semibold), color: palette.dim)
             }
             return
@@ -1676,9 +1676,11 @@ final class TrackDashboardRenderer {
         g.fillEllipse(in: CGRect(x: card.maxX - 48, y: card.minY + 20, width: 32, height: 32))
         symbol(media.isPlaying ? "pause.fill" : "play.fill", in: CGRect(x: card.maxX - 42, y: card.minY + 26, width: 20, height: 20), size: 16)
         text(media.sourceName, x: card.maxX - 16, baseline: card.minY + 110, font: upright(12), color: palette.dim, alignment: .right)
-        fitted(media.title, rect: CGRect(x: px, y: card.minY + 126, width: innerW, height: 28), font: .systemFont(ofSize: 22, weight: .bold))
-        let subText = (lyric?.isEmpty == false) ? lyric! : media.artist
-        fitted(subText, rect: CGRect(x: px, y: card.minY + 158, width: innerW, height: 20), font: .systemFont(ofSize: 15, weight: .semibold), color: palette.secondary)
+        // 同 Coda 锁屏歌词：主文本显示歌词行，没歌词/间奏回歌名；
+        // lyric 已由 showMusicLyrics 开关门控，关时为 nil 即歌名+歌手。
+        let primaryText = (lyric?.isEmpty == false) ? lyric! : media.title
+        fitted(primaryText, rect: CGRect(x: px, y: card.minY + 126, width: innerW, height: 28), font: .systemFont(ofSize: 22, weight: .bold))
+        fitted(media.displaySecondary, rect: CGRect(x: px, y: card.minY + 158, width: innerW, height: 20), font: .systemFont(ofSize: 15, weight: .semibold), color: palette.secondary)
         progressBar(g, x: px, y: card.minY + 188, width: innerW, fraction: fraction)
         text(clock(Int(media.elapsed)), x: px, baseline: card.minY + 212, font: upright(14), color: palette.secondary)
         let remaining = media.duration > 0 ? "-" + clock(Int(max(0, media.duration - media.elapsed))) : "--:--"

@@ -412,9 +412,9 @@ final class AeroNavDashboardRenderer {
     private func widgetData(_ kind: NavWidgetKind, _ f: Frame) -> Widget {
         switch kind {
         case .music:
-            guard let m = f.media else { return Widget(value: "暂无播放", detail: "Apple Music", ratio: nil, tint: sub) }
+            guard let m = f.media else { return Widget(value: "暂无播放", detail: "", ratio: nil, tint: sub) }
             let ratio = m.duration > 0 && m.elapsed.isFinite ? CGFloat(m.elapsed / m.duration) : nil
-            return Widget(value: m.title, detail: m.displaySecondary, ratio: ratio, tint: blue)
+            return Widget(value: m.displayPrimary, detail: m.displaySecondary, ratio: ratio, tint: blue)
         case .accel:
             let value = f.sprint.map { String(format: "%.2f s", $0) } ?? "— s"
             return Widget(value: value, detail: String(format: "%+.2f G", f.forwardG),

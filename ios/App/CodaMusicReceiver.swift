@@ -5,9 +5,17 @@ import UIKit
 /// Receives Coda now-playing state over loopback UDP (protocol v1,
 /// see yadaflow-coda-protocol.md). Coda pushes full-state JSON packets to
 /// 127.0.0.1:48271; loopback needs no local-network permission, no App
-/// Group and no shared signing identity. When the Coda state is fresh it
-/// takes priority over Apple Music in the dashboard music card; on timeout
-/// or a bye packet the card falls back to the existing Apple Music source.
+/// Group and no shared signing identity.
+///
+/// Source lock (sun 定版): the card shows whichever source was last
+/// actively used and never auto-switches. A playing Coda packet locks the
+/// card to Coda; pausing keeps the Coda state on the card indefinitely
+/// (a suspended Coda stops heartbeating, so no expiry), and a bye leaves
+/// the card frame with empty/placeholder content instead of falling back
+/// to Apple Music. Apple Music takes over only when it is actually
+/// playing while Coda is not (see `noteApplePlaying`), and a later
+/// playing Coda packet locks back to Coda. Before any Coda contact the
+/// card behaves as upstream (Apple Music).
 final class CodaMusicReceiver {
     static let shared = CodaMusicReceiver()
 
@@ -67,12 +75,21 @@ final class CodaMusicReceiver {
     /// the sink is responsible for hopping to the main thread.
     var onLog: ((String) -> Void)?
 
+    /// Which source the music card is locked to. `.none` until first
+    /// contact with either source; only an actively playing source can
+    /// steal the lock, paused heartbeats never do.
+    private enum ActiveSource { case none, coda, apple }
+
     private let queue = DispatchQueue(label: "coda.music.receiver")
     private var listener: NWListener?
     private var session: String?
     private var lastSeq = 0
     private var state: State?
     private var coverCache: (trackID: String, image: UIImage)?
+    private var activeSource: ActiveSource = .none
+    /// Last valid Coda packet (state or bye), for TTL unlock when Coda
+    /// dies without bye. Paused heartbeat (5s) keeps this fresh.
+    private var lastPacketAt: TimeInterval = 0
 
     private init() {}
 
@@ -86,7 +103,7 @@ final class CodaMusicReceiver {
             parameters.requiredLocalEndpoint = NWEndpoint.hostPort(
                 host: NWEndpoint.Host("127.0.0.1"), port: 48271)
             guard let listener = try? NWListener(using: parameters) else {
-                self.onLog?("Coda 音乐卡：UDP 48271 监听创建失败，卡片保持 Apple Music")
+                self.onLog?("Coda 音乐卡：UDP 48271 监听创建失败")
                 return
             }
             listener.newConnectionHandler = { [weak self] connection in
@@ -132,10 +149,15 @@ final class CodaMusicReceiver {
         }
         guard packet.seq > lastSeq else { return }
         lastSeq = packet.seq
+        lastPacketAt = ProcessInfo.processInfo.systemUptime
         if packet.type == "bye" {
-            onLog?("Coda 音乐卡：收到 bye，卡片回退 Apple Music")
+            // No info: card frame stays, content empties. The lock stays
+            // on Coda (no Apple Music fallback) until Apple Music is
+            // actually played or Coda pushes again.
+            onLog?("Coda 音乐卡：收到 bye，卡片清空（不切 Apple Music）")
             state = nil
             coverCache = nil
+            if activeSource == .none { activeSource = .coda }
             return
         }
         guard packet.type == "state",
@@ -169,6 +191,12 @@ final class CodaMusicReceiver {
             lyric: packet.lyric,
             receivedAt: ProcessInfo.processInfo.systemUptime
         )
+        // Only active playback steals the lock. A paused packet locks
+        // only on first contact, so Coda's paused heartbeat can never
+        // pull the card back after the user switched to Apple Music.
+        if state?.playing == true || activeSource == .none {
+            activeSource = .coda
+        }
     }
 
     private static func sanitized(_ value: Double?) -> TimeInterval {
@@ -176,23 +204,73 @@ final class CodaMusicReceiver {
         return min(value, 86_400)
     }
 
-    /// Fresh Coda snapshot, or nil when stale/absent so the caller falls
-    /// back to Apple Music. Timeout: 8s while playing, 30s while paused
-    /// (a suspended Coda stops heartbeating; paused state lingers longer).
-    func snapshot(isWide: Bool) -> DashboardViewController.MediaSnapshot? {
+    /// What the dashboard should do about the music card this frame.
+    enum CardDecision {
+        /// Show this Coda snapshot (playing or paused-locked).
+        case coda(DashboardViewController.MediaSnapshot)
+        /// Locked to Coda but no info (bye): card frame with empty
+        /// content, never Apple Music.
+        case empty
+        /// Not locked to Coda: caller may use Apple Music, and must
+        /// report back via `noteApplePlaying()` if it is playing.
+        case appleAllowed
+    }
+
+    /// True while Coda packets are arriving with playing=true. Used by
+    /// the dashboard to decide whether Apple Music playback may take
+    /// over the lock.
+    var codaFreshPlaying: Bool {
+        queue.sync {
+            guard let state, state.playing else { return false }
+            return ProcessInfo.processInfo.systemUptime - state.receivedAt <= 8
+        }
+    }
+
+    /// Apple Music is actually playing while Coda is not: it becomes
+    /// the last-used source. Pausing Apple afterwards keeps Apple on
+    /// the card; Coda's paused heartbeat does not steal it back.
+    func noteApplePlaying() {
+        queue.async { [weak self] in self?.activeSource = .apple }
+    }
+
+    /// Locked-source decision for one render frame. No expiry: a paused
+    /// Coda state stays on the card indefinitely. A playing state whose
+    /// heartbeat stopped (Coda killed/suspended mid-play) freezes its
+    /// progress and shows as paused instead of switching sources.
+    func cardDecision(isWide: Bool) -> CardDecision {
         startIfNeeded()
         return queue.sync {
-            guard let state else { return nil }
+            // TTL unlock: heartbeat fully stopped >60s (Coda killed,
+            // bye lost) releases the lock. Apple-playing is handled by
+            // the caller before this, so reaching here means Apple is
+            // not playing. Paused heartbeat keeps lastPacketAt fresh.
+            if activeSource == .coda, lastPacketAt > 0,
+               ProcessInfo.processInfo.systemUptime - lastPacketAt > 60 {
+                activeSource = .none
+                state = nil
+                coverCache = nil
+                onLog?("Coda 音乐卡：心跳中断超过 60 秒，解除来源锁定")
+                return .empty
+            }
+            guard activeSource == .coda else { return .appleAllowed }
+            guard let state else { return .empty }
             let now = ProcessInfo.processInfo.systemUptime
-            let timeout: TimeInterval = state.playing ? 8 : 30
-            guard now - state.receivedAt <= timeout else { return nil }
-            var elapsed = state.elapsed + max(0, now - state.ts) * state.rate
+            let stale = now - state.receivedAt > 8
+            let playing = state.playing && !stale
+            var elapsed = state.elapsed
+            if playing {
+                elapsed += max(0, now - state.ts) * state.rate
+            } else if state.playing {
+                // Freeze at the last heartbeat instead of extrapolating
+                // to the end of the track.
+                elapsed += max(0, state.receivedAt - state.ts) * state.rate
+            }
             if state.duration > 0 { elapsed = min(elapsed, state.duration) }
             let artwork = coverCache?.trackID == state.trackID ? coverCache?.image : nil
-            return DashboardViewController.MediaSnapshot(
+            return .coda(DashboardViewController.MediaSnapshot(
                 title: state.title, artist: state.artist, artwork: artwork,
                 elapsed: elapsed, duration: state.duration,
-                isPlaying: state.playing, sourceName: "Coda", lyric: state.lyric)
+                isPlaying: playing, sourceName: "Coda", lyric: state.lyric))
         }
     }
 }

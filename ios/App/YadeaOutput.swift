@@ -59,10 +59,31 @@ final class YadeaOutput {
         session?.updateFraming(framing)
     }
 
+    private var pendingDashboardFrame: (image: CGImage?, nativeLayout: Bool, validUntil: Date?)?
+    private var dashboardFrameDrainScheduled = false
+    private let dashboardFrameLock = NSLock()
+
     func displayDashboardFrame(_ image: CGImage?, nativeLayout: Bool, validUntil: Date?) {
-        guard let session else { return }
-        queue.async {
-            session.setDashboardFrame(image.map { CIImage(cgImage: $0) }, nativeLayout: nativeLayout, validUntil: validUntil)
+        // Coalesce: if the output queue is stalled (weak instrument
+        // Wi-Fi), keep only the newest frame instead of piling one
+        // block per rendered frame behind encode/send work.
+        let shouldSchedule = dashboardFrameLock.withLock { () -> Bool in
+            pendingDashboardFrame = (image, nativeLayout, validUntil)
+            if dashboardFrameDrainScheduled { return false }
+            dashboardFrameDrainScheduled = true
+            return true
+        }
+        guard shouldSchedule else { return }
+        queue.async { [weak self] in
+            guard let self else { return }
+            let pending = self.dashboardFrameLock.withLock { () -> (image: CGImage?, nativeLayout: Bool, validUntil: Date?)? in
+                self.dashboardFrameDrainScheduled = false
+                defer { self.pendingDashboardFrame = nil }
+                return self.pendingDashboardFrame
+            }
+            guard let pending, let session = self.session else { return }
+            session.setDashboardFrame(pending.image.map { CIImage(cgImage: $0) },
+                                      nativeLayout: pending.nativeLayout, validUntil: pending.validUntil)
         }
     }
 
@@ -114,6 +135,12 @@ final class YadeaOutput {
         private var decodeError: Error?
 
         private var timer: DispatchSourceTimer?
+        /// Heartbeat runs on its own queue/timer: frame encode + UDP
+        /// send share `queue`, and on weak instrument Wi-Fi a stalled
+        /// frame path must not starve the 1s heartbeat that keeps the
+        /// instrument from closing the TCP control channel.
+        private let heartbeatQueue = DispatchQueue(label: "CarWithin.yadea.heartbeat", qos: .userInitiated)
+        private var heartbeatTimer: DispatchSourceTimer?
         private var tcp: YadeaTCPSocket?
         private var udp: NinebotUDPSocket?
         private var rxBuffer: [UInt8] = []
@@ -179,7 +206,6 @@ final class YadeaOutput {
         private var droppedBytes: [UInt8] = []
         private var lastDroppedLog = -Double.infinity
         private var imageSequence = 1
-        private var nextHeartbeat = 0.0
         private var nextFrameAt = 0.0
         private var outputInterval: Double { Double(navConfig.frameIntervalMs) / 1000 }
         private var statsStartedAt = 0.0
@@ -234,7 +260,7 @@ final class YadeaOutput {
                 let control = YadeaTCPSocket()
                 try control.connect(remoteIP: target, port: YadeaProtocol.controlPort,
                                     timeout: reconnectDeadline == nil ? 4 : 1)
-                tcp = control
+                lock.withLock { tcp = control }
                 onLog("雅迪：TCP 8888 控制 + UDP 8889 图片 · JPEG 分片")
                 // 启动序列：HEARTBEAT + NAV_START 合并一条 TCP 发送
                 let startup = YadeaProtocol.buildFullFrame(type: YadeaProtocol.cmdHeartbeat,
@@ -372,8 +398,9 @@ final class YadeaOutput {
         private func reconnectControl(after error: Error) {
             timer?.cancel()
             timer = nil
+            stopHeartbeatTimer()
             tcp?.close()
-            tcp = nil
+            lock.withLock { tcp = nil }
             udp = nil
             rxBuffer.removeAll()
             stallWaits = 0
@@ -549,7 +576,6 @@ final class YadeaOutput {
             let startingOutput = phase != .running
             phase = .running
             nextFrameAt = now
-            nextHeartbeat = now
             if startingOutput {
                 statsStartedAt = now
                 sentFrames = 0
@@ -557,6 +583,7 @@ final class YadeaOutput {
                 sentJPEGBytes = 0
                 lastLoggedDeadline = nil
             }
+            startHeartbeatTimer()
             let display = navConfig
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.active else { return }
@@ -566,18 +593,38 @@ final class YadeaOutput {
             report("正在投屏 · \(navConfig.width)×\(navConfig.height)（等比防压扁）· JPEG\(zoom)")
         }
 
-        private func runFrameAndHeartbeat(now: Double) {
-            guard let tcp else { return }
-            reportFrameStats(now: now)
-            // 心跳：每秒一次
-            if now >= nextHeartbeat {
-                nextHeartbeat = now + 1
+        private func startHeartbeatTimer() {
+            guard heartbeatTimer == nil else { return }
+            let timer = DispatchSource.makeTimerSource(queue: heartbeatQueue)
+            timer.schedule(deadline: .now(), repeating: .seconds(1), leeway: .milliseconds(50))
+            timer.setEventHandler { [weak self] in
+                guard let self, self.active, let tcp = self.lock.withLock({ self.tcp }) else { return }
                 do {
+                    // Short timeout: a heartbeat that cannot go out in
+                    // 1s is dropped, never blocks for the default 4s.
                     try tcp.write(YadeaProtocol.data(YadeaProtocol.buildFullFrame(
-                        type: YadeaProtocol.cmdHeartbeat, payload: YadeaProtocol.buildHeartbeatPayload())))
+                        type: YadeaProtocol.cmdHeartbeat, payload: YadeaProtocol.buildHeartbeatPayload())),
+                        timeout: 1)
                 } catch let error as YadeaError where error.isTransient {}
-                catch { reconnectControl(after: error); return }
+                catch {
+                    self.queue.async { [weak self] in
+                        guard let self, self.active, self.lock.withLock({ self.tcp }) === tcp else { return }
+                        self.reconnectControl(after: error)
+                    }
+                }
             }
+            heartbeatTimer = timer
+            timer.resume()
+        }
+
+        private func stopHeartbeatTimer() {
+            heartbeatTimer?.cancel()
+            heartbeatTimer = nil
+        }
+
+        private func runFrameAndHeartbeat(now: Double) {
+            guard tcp != nil else { return }
+            reportFrameStats(now: now)
             // Never retransmit a frozen turn/speed JPEG after the originating fix
             // expires. Keep heartbeats running; do not fall back to hidden CarPlay.
             if !showsCalibration, dashboardFrame != nil {
@@ -630,7 +677,7 @@ final class YadeaOutput {
                 guard let udp else { return }
                 for (index, frame) in frames.enumerated() {
                     guard active else { return }
-                    try udp.send(YadeaProtocol.data(frame))
+                    try udp.send(YadeaProtocol.data(frame), retryOnBackpressure: false)
                     // 分片较多时轻微退避，避免 Wi-Fi 驱动队列溢出丢包
                     if frames.count > 20, index + 1 < frames.count, (index + 1).isMultiple(of: 8) {
                         usleep(500)
@@ -941,6 +988,10 @@ final class YadeaOutput {
             lock.withLock { acceptingFrames = false }
             timer?.cancel()
             timer = nil
+            stopHeartbeatTimer()
+            // Drain any in-flight heartbeat so its bytes cannot
+            // interleave with the NAV_END frame below.
+            heartbeatQueue.sync {}
             // 结束握手：NAV_END + 短等 0x23
             if let tcp {
                 do {
@@ -950,7 +1001,7 @@ final class YadeaOutput {
                 } catch {}
             }
             tcp?.close()
-            tcp = nil
+            lock.withLock { tcp = nil }
             udp = nil
             rxBuffer.removeAll()
             decoder?.invalidate()
@@ -1027,15 +1078,18 @@ private final class YadeaTCPSocket: @unchecked Sendable {
     }
 
     func write(_ data: Data, timeout: TimeInterval = 4) throws {
-        lock.lock()
-        defer { lock.unlock() }
-        guard descriptor >= 0 else { throw YadeaError.closed }
+        // Capture the fd under the lock, then poll/send without holding
+        // it: heartbeat writes (own queue) must not block control reads
+        // on the frame queue, and vice versa. close() shutdown()s the
+        // fd, which wakes a pending poll/send with an error.
+        let fd = lock.withLock { descriptor }
+        guard fd >= 0 else { throw YadeaError.closed }
         let deadline = Self.now + timeout
         var offset = 0
         while offset < data.count {
-            try Self.wait(descriptor, events: Int16(POLLOUT), deadline: deadline, operation: "发送仪表数据")
+            try Self.wait(fd, events: Int16(POLLOUT), deadline: deadline, operation: "发送仪表数据")
             let sent = data.withUnsafeBytes {
-                Darwin.send(descriptor, $0.baseAddress!.advanced(by: offset), data.count - offset, 0)
+                Darwin.send(fd, $0.baseAddress!.advanced(by: offset), data.count - offset, 0)
             }
             if sent > 0 { offset += sent }
             else if sent == 0 { throw YadeaError.closed }
@@ -1047,10 +1101,9 @@ private final class YadeaTCPSocket: @unchecked Sendable {
 
     /// 非阻塞读取可用字节。无数据（超时/EAGAIN）返回 nil，对端关闭抛 closed。
     func readSome(maxBytes: Int, timeoutMs: Int) throws -> Data? {
-        lock.lock()
-        defer { lock.unlock() }
-        guard descriptor >= 0 else { throw YadeaError.closed }
-        var item = pollfd(fd: descriptor, events: Int16(POLLIN), revents: 0)
+        let fd = lock.withLock { descriptor }
+        guard fd >= 0 else { throw YadeaError.closed }
+        var item = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
         let result = Darwin.poll(&item, 1, Int32(max(1, timeoutMs)))
         if result == 0 { return nil }
         if result < 0 {
@@ -1059,7 +1112,7 @@ private final class YadeaTCPSocket: @unchecked Sendable {
         }
         if item.revents & Int16(POLLNVAL) != 0 { throw YadeaError.closed }
         var buffer = [UInt8](repeating: 0, count: maxBytes)
-        let n = Darwin.recv(descriptor, &buffer, maxBytes, 0)
+        let n = Darwin.recv(fd, &buffer, maxBytes, 0)
         if n > 0 { return Data(buffer.prefix(n)) }
         if n == 0 { throw YadeaError.closed }
         if errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR { return nil }
