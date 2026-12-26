@@ -12,10 +12,10 @@ enum FragmentedMP4 {
     static func format(parameters: VideoParameterSets, width: Int, height: Int, fps: Int) throws -> Format {
         guard parameters.isComplete,
               (1...65_535).contains(width), (1...65_535).contains(height),
-              (30...60).contains(fps), fps.isMultiple(of: 5) else {
+              (10...60).contains(fps), fps.isMultiple(of: 5) else {
             throw MP4Error.invalidFormat
         }
-        // Each CarPlay rate from 30 to 60 FPS in steps of five divides this exactly.
+        // Each rate from 10 (ride dashboard) to 60 FPS in steps of five divides this exactly.
         let timescale: UInt32 = 138_600
         let duration = timescale / UInt32(fps)
         let record = try parameters.decoderConfigurationRecord()

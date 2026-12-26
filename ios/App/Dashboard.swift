@@ -656,6 +656,7 @@ final class DashboardViewController: UIViewController, CLLocationManagerDelegate
     private var switcherVisibleUntil: TimeInterval = 0
     private var projectionStatus = "正在准备仪表投屏"
     private var frameTimer: Timer?
+    private var lastPreviewUpdateUptime: TimeInterval = 0
     private var tripStartedAt: TimeInterval?
     private var lastFix: CLLocation?
     private var distanceAnchor: CLLocation?
@@ -2033,7 +2034,14 @@ final class DashboardViewController: UIViewController, CLLocationManagerDelegate
             }
         }
 
-        if UIApplication.shared.applicationState == .active { preview.image = image }
+        // On-screen preview refreshes at ~1 FPS while projecting: the
+        // instrument still gets every frame via onFrame, but re-laying
+        // out the full-size preview at 10 FPS made scrolling jank.
+        if UIApplication.shared.applicationState == .active,
+           nowUptime - lastPreviewUpdateUptime >= 1 {
+            lastPreviewUpdateUptime = nowUptime
+            preview.image = image
+        }
         let speedDescription = reading.valid ? "时速 \(reading.speed) 公里" : "暂无速度读数"
         let navigationDescription = style.isSelectable && guidance != .idle
             ? "，\(guidance.title) \(guidance.distance) \(guidance.detail)"

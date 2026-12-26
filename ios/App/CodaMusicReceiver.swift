@@ -43,6 +43,10 @@ final class CodaMusicReceiver {
         var receivedAt: TimeInterval
     }
 
+    /// Log sink injected by ReceiverViewController; called on `queue`,
+    /// the sink is responsible for hopping to the main thread.
+    var onLog: ((String) -> Void)?
+
     private let queue = DispatchQueue(label: "coda.music.receiver")
     private var listener: NWListener?
     private var session: String?
@@ -61,12 +65,16 @@ final class CodaMusicReceiver {
             let parameters = NWParameters.udp
             parameters.requiredLocalEndpoint = NWEndpoint.hostPort(
                 host: NWEndpoint.Host("127.0.0.1"), port: 48271)
-            guard let listener = try? NWListener(using: parameters) else { return }
+            guard let listener = try? NWListener(using: parameters) else {
+                self.onLog?("Coda 音乐卡：UDP 48271 监听创建失败，卡片保持 Apple Music")
+                return
+            }
             listener.newConnectionHandler = { [weak self] connection in
                 self?.receive(on: connection)
             }
             listener.stateUpdateHandler = { [weak self] state in
-                if case .failed = state {
+                if case .failed(let error) = state {
+                    self?.onLog?("Coda 音乐卡：UDP 监听失败（\(error.localizedDescription)），下次投屏重试")
                     self?.queue.async { self?.listener = nil }
                 }
             }
@@ -105,12 +113,16 @@ final class CodaMusicReceiver {
         guard packet.seq > lastSeq else { return }
         lastSeq = packet.seq
         if packet.type == "bye" {
+            onLog?("Coda 音乐卡：收到 bye，卡片回退 Apple Music")
             state = nil
             coverCache = nil
             return
         }
         guard packet.type == "state",
               let trackID = packet.trackID, let title = packet.title else { return }
+        if state?.trackID != trackID {
+            onLog?("Coda 音乐卡：收到推送《\(title)》")
+        }
         if state?.trackID != trackID {
             coverCache = nil
         }

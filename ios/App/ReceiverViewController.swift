@@ -841,6 +841,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     /// 没连上则什么都不做，若自动连接 CarPlay 也开着，再走 CarPlay 的
     /// 蓝牙唤醒 + 等待（原版行为）。都开时谁先就绪谁先连。
     private func autoConnectIfNeeded() {
+        log("自动连接检查：自动投送表盘=\(autoConnectDashboard ? "开" : "关")，自动连接 CarPlay=\(autoConnectCarPlay ? "开" : "关")")
         if autoConnectDashboard, supportsCarPlayDashboard {
             attemptAutoDashboard(force: false, thenCarPlayFallback: true)
         } else if autoConnectCarPlay {
@@ -851,6 +852,11 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     /// 自动连接 CarPlay（原版路径）：要求 MFI 身份，蓝牙唤醒 + 等待仪表 Wi-Fi。
     /// force 为拨开开关时用，绕过本前台周期已尝试标记。
     private func attemptAutoCarPlay(force: Bool) {
+        // 双会话互斥：表盘投屏中绝不启动 CarPlay（2026-12-26 实测双开抢仪表）。
+        if standaloneDashboardRunning {
+            log(CWL("自动连接 CarPlay：表盘投屏中，不启动 CarPlay 会话"))
+            return
+        }
         guard autoConnectCarPlay, hasValidWifiPreset,
               !standaloneDashboardRunning, !running, !waitingForNetwork,
               !pendingYadeaAutoStart, !finishingSessionLog,
@@ -880,11 +886,20 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             }
             suppressedAutoDashboardGateway = nil
         }
-        guard autoConnectDashboard, supportsCarPlayDashboard, hasValidWifiPreset,
-              !standaloneDashboardRunning, !running, !waitingForNetwork,
-              !pendingYadeaAutoStart, !finishingSessionLog,
-              rideDashboard == nil, presentedViewController == nil,
-              force || !didAutoConnect else {
+        let blockReason: String? =
+            !autoConnectDashboard ? "自动投送表盘开关关" :
+            !supportsCarPlayDashboard ? "当前输出不支持骑行表盘" :
+            !hasValidWifiPreset ? "Wi-Fi 预设无效" :
+            standaloneDashboardRunning ? "表盘已在投屏" :
+            running ? "CarPlay 会话运行中（互斥）" :
+            waitingForNetwork ? "正在等待网络" :
+            pendingYadeaAutoStart ? "CarPlay 自动启动待处理" :
+            finishingSessionLog ? "会话日志收尾中" :
+            rideDashboard != nil ? "表盘界面已存在" :
+            presentedViewController != nil ? "有界面正在呈现" :
+            (!force && didAutoConnect) ? "本前台周期已尝试过" : nil
+        if let blockReason {
+            log("自动投送表盘：不启动（\(blockReason)）")
             if thenCarPlayFallback { attemptAutoCarPlay(force: false) }
             return
         }
@@ -916,7 +931,15 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             guard let readyAddress,
                   modeSnapshot != .yadea
                     || ReceiverConfiguration.wifiIPv4Address() == readyAddress else {
-                self.log(CWL("自动投送表盘：未连上预设仪表 Wi-Fi，不自动连接"))
+                let wifiReason: String
+                if let wifiIP = ReceiverConfiguration.wifiIPv4Address() {
+                    wifiReason = wifiIP.hasPrefix("169.254.")
+                        ? "IP 为 169.254 自分配地址（\(wifiIP)），热点未就绪"
+                        : "网关不匹配（当前 IP \(wifiIP)，非预设仪表 Wi-Fi）"
+                } else {
+                    wifiReason = "未连 Wi-Fi 或未分配 IP"
+                }
+                self.log("自动投送表盘：不自动连接（\(wifiReason)）")
                 if thenCarPlayFallback { self.attemptAutoCarPlay(force: false) }
                 return
             }
@@ -949,7 +972,10 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
 
     /// 供快捷指令调用：yadaflow://start
     @objc private func handleAutoStartRequest() {
-        guard !running, !waitingForNetwork, !standaloneDashboardRunning, !finishingSessionLog else { return }
+        guard !running, !waitingForNetwork, !standaloneDashboardRunning, !finishingSessionLog else {
+            log(CWL("自动连接请求已忽略：已有会话运行中（双会话互斥）"))
+            return
+        }
         guard identity != nil else {
             log(CWL("自动连接请求已忽略：尚未载入 MFI 身份"))
             return
@@ -958,7 +984,21 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         startAutomatically()
     }
 
+    /// Coda 音乐卡接收器随投屏启动即监听，不等表盘渲染取数
+    /// （needsMedia 为 false 时渲染不取数，懒启动会永远收不到包）。
+    private func startCodaMusicReceiver() {
+        CodaMusicReceiver.shared.onLog = { [weak self] message in
+            DispatchQueue.main.async { self?.log(message) }
+        }
+        CodaMusicReceiver.shared.startIfNeeded()
+    }
+
     private func startAutomatically() {
+        guard !standaloneDashboardRunning, !running else {
+            log(CWL("自动启动 CarPlay 已拦截：已有会话运行中（双会话互斥）"))
+            return
+        }
+        startCodaMusicReceiver()
         didAutoConnect = true
         view.endEditing(true)
         refreshNetworkAddresses()
@@ -2706,7 +2746,13 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     }
 
     private func startStandaloneRideDashboard(auto: Bool) {
+        // 双会话互斥：CarPlay 运行/等待中不启动 standalone 表盘。
+        guard !running, !waitingForNetwork else {
+            log(CWL("表盘投屏未启动：CarPlay 会话运行中（双会话互斥）"))
+            return
+        }
         guard rideDashboard == nil, presentedViewController == nil, !finishingSessionLog else { return }
+        startCodaMusicReceiver()
         let usesBrowser = outputMode == .browser
         if outputMode == .yadea {
             let target = (yadeaAddressField.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2846,7 +2892,15 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         autoDashboardCheckGeneration += 1
         didAutoConnect = true
         if standaloneDashboardRunning {
+            // 统一停止：表盘与 CarPlay 两条会话一起停（双开时只关表盘
+            // 会留下 CarPlay 继续抢仪表，界面也切不回来）。
             closeRideDashboard(manual: true)
+            if running || waitingForNetwork {
+                yadeaBluetooth.stop()
+                pendingYadeaAutoStart = false
+                stop()
+            }
+            refreshHomeReadinessUI()
             return
         }
         pendingYadeaAutoStart = false
@@ -2865,7 +2919,13 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     private var skipWiFiMismatchCheckOnce = false
 
     private func toggleReceiver() {
+        // 双会话互斥：表盘投屏中不启动 CarPlay 会话（停止走 startButtonTapped）。
+        guard !standaloneDashboardRunning else {
+            log(CWL("CarPlay 未启动：表盘投屏中（双会话互斥）"))
+            return
+        }
         guard rideDashboard == nil else { return }
+        if !running, !waitingForNetwork { startCodaMusicReceiver() }
         guard !finishingSessionLog else { return }
         if running || waitingForNetwork { stop(); return }
         if !restartingAutomatically { networkRestartCount = 0 }
@@ -3049,7 +3109,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     }
 
     private func waitForLocalNetwork(requireYadeaWiFi: Bool = false) {
-        guard !running, !waitingForNetwork, !finishingSessionLog else { return }
+        guard !running, !waitingForNetwork, !finishingSessionLog, !standaloneDashboardRunning else { return }
         waitingForNetwork = true
         modeControl.isEnabled = false
         setEditing(false)
@@ -3067,6 +3127,15 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
                 guard !Task.isCancelled, let self else { return }
                 let address = requireYadeaWiFi ? await self.readyYadeaWiFiAddress() : self.localCarPlayAddress
                 guard !Task.isCancelled, self.waitingForNetwork else { return }
+                // 等待期间表盘已投屏：放弃 CarPlay 启动（双会话互斥）。
+                if self.standaloneDashboardRunning {
+                    self.log(CWL("CarPlay 自动启动已放弃：表盘投屏中（双会话互斥）"))
+                    self.waitingForNetwork = false
+                    self.modeControl.isEnabled = true
+                    self.setEditing(true)
+                    self.pendingYadeaAutoStart = false
+                    return
+                }
                 if let address, address == candidate, UIApplication.shared.applicationState == .active {
                     if requireYadeaWiFi {
                         self.pendingYadeaAutoStart = false

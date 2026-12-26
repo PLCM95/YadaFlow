@@ -44,6 +44,7 @@ final class VideoOutputServer {
         var reportedMessages = 0
         var fragmentSequence: UInt32 = 1
         var decodeTime: UInt64 = 0
+        var previousArrivalUs: UInt64?
         /// True while this viewer holds at least one CarPlay finger.
         var touching = false
         /// WebCodecs viewers get raw AVCC/HVCC samples instead of fMP4 fragments.
@@ -628,7 +629,7 @@ final class VideoOutputServer {
             if client.waitingForIDR {
                 guard keyframe else { return }
                 client.waitingForIDR = false; client.streamStarted = true
-                client.fragmentSequence = 1; client.decodeTime = 0
+                client.fragmentSequence = 1; client.decodeTime = 0; client.previousArrivalUs = nil
                 var message: [String: Any] = ["type": "format", "codec": format.codecString, "name": parameters.codec.displayName,
                     "width": width, "height": height, "fps": fps, "viewers": viewerCount,
                     "duration": Int(format.sampleDuration), "timescale": Int(format.timescale),
@@ -647,9 +648,18 @@ final class VideoOutputServer {
                 sendWebSocket(packet, opcode: 2, to: client)
                 return
             }
+            // Variable-rate source (ride dashboard dedupes to ~1 FPS when
+            // stationary): count real arrival intervals like CarPlayHLS,
+            // else the MSE timeline compresses and the buffer drains.
+            let elapsedUs = client.previousArrivalUs.flatMap { frame.arrivalUs >= $0 ? frame.arrivalUs - $0 : nil }
+            let duration = elapsedUs.map {
+                UInt32(max(1, min(Double(format.timescale) * 3,
+                    (Double($0) * Double(format.timescale) / 1_000_000).rounded())))
+            } ?? format.sampleDuration
+            client.previousArrivalUs = frame.arrivalUs
             let fragment = FragmentedMP4.fragment(sequence: client.fragmentSequence, decodeTime: client.decodeTime,
-                                                   duration: format.sampleDuration, accessUnit: sample, keyframe: keyframe)
-            client.fragmentSequence &+= 1; client.decodeTime &+= UInt64(format.sampleDuration)
+                                                   duration: duration, accessUnit: sample, keyframe: keyframe)
+            client.fragmentSequence &+= 1; client.decodeTime &+= UInt64(duration)
             let kind: BrowserPacket = client.usesAudioClock
                 ? (keyframe ? .timedKeyframe : .timedDelta) : (keyframe ? .keyframe : .delta)
             var packet = Data([kind.rawValue])
