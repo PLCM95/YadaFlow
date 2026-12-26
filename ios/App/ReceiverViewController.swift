@@ -1076,7 +1076,10 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate,
     private let bluetoothSetupSwitch = UISwitch()
     private var needsNetworkDetails: Bool { modeControl.selectedSegmentIndex != 0 || bluetoothSetupSwitch.isOn }
     private let startButton = UIButton(type: .system)
-    private weak var rideDashboard: DashboardViewController?
+    // 强引用：自动路径确认前未 present，weak 会让表盘界面创建后立即释放
+    // （日志「表盘界面不存在」+0 FPS）。closeRideDashboard 已置 nil，
+    // dashboard 闭包弱引用 self，无泄漏环。
+    private var rideDashboard: DashboardViewController?
     private let heading = UILabel()
     private let explanation = UILabel()
     private let statusLabel = UILabel()
