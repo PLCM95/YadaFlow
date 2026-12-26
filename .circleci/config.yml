@@ -1,0 +1,71 @@
+# CircleCI: unsigned YadaFlow IPA for p12 re-signing.
+# Builds run only when triggered through the API with run-build=true,
+# so ordinary pushes never spend macOS credits. Every build needs
+# sun's explicit confirmation first.
+
+version: 2.1
+
+parameters:
+  run-build:
+    type: boolean
+    default: false
+
+jobs:
+  build-unsigned-ipa:
+    macos:
+      xcode: 26.6
+    resource_class: m4pro.medium
+    environment:
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+    steps:
+      - checkout
+
+      - run:
+          name: Generate project (globs App/*.swift, incl. CodaMusicReceiver)
+          command: |
+            cd ios
+            python3 Tools/generate_project.py
+
+      - run:
+          name: Build unsigned Release app
+          no_output_timeout: 30m
+          command: |
+            cd ios
+            set -o pipefail
+            xcodebuild -project TDSCarKit.xcodeproj -scheme TDSCarKit \
+              -configuration Release -sdk iphoneos CODE_SIGNING_ALLOWED=NO \
+              -derivedDataPath build/source 2>&1 | tee ../xcodebuild.log
+
+      - run:
+          name: Package unsigned IPA
+          command: |
+            APP=$(find ios/build/source/Build/Products/Release-iphoneos -maxdepth 1 -name "*.app" | head -1)
+            test -n "$APP"
+            mkdir -p build/Payload
+            cp -R "$APP" build/Payload/
+            cd build && zip -qry YadaFlow-unsigned.ipa Payload && cd ..
+            shasum -a 256 build/YadaFlow-unsigned.ipa > build/YadaFlow-unsigned.ipa.sha256
+            ls -lh build/YadaFlow-unsigned.ipa
+
+      - store_artifacts:
+          path: build/YadaFlow-unsigned.ipa
+          destination: ipa
+
+      - store_artifacts:
+          path: build/YadaFlow-unsigned.ipa.sha256
+          destination: ipa
+
+      - store_artifacts:
+          path: xcodebuild.log
+          destination: logs
+          when: always
+
+workflows:
+  unsigned-ipa:
+    when: << pipeline.parameters.run-build >>
+    jobs:
+      - build-unsigned-ipa:
+          filters:
+            branches:
+              only:
+                - my-dev
