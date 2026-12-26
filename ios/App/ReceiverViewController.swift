@@ -11,7 +11,7 @@ import Security
 import VisionKit
 #endif
 
-final class ReceiverViewController: UIViewController, CLLocationManagerDelegate {
+final class ReceiverViewController: UIViewController, CLLocationManagerDelegate, UIScrollViewDelegate {
     private let receiver = NativeReceiver()
     private let antBMS = ANTBMSController()
     private let bluetooth = BLEBootstrap()
@@ -745,6 +745,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     /// 自动路径延迟 present：先启动仪表握手，displayConfig 确认后才弹界面，
     /// 连接失败就静默收尾，不再弹一下又关。手动路径保持立即 present。
     private var pendingAutoDashboardPresentation = false
+    private var autoDashboardPresentRetries = 0
     private var autoDashboardConfirmed = false
     private var autoDashboardConfirmTimeout: DispatchWorkItem?
     private let yadeaBluetooth = YadeaBLEScanner()
@@ -1615,6 +1616,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         let scroll = connectScroll
         scroll.translatesAutoresizingMaskIntoConstraints = false
         scroll.keyboardDismissMode = .interactive
+        scroll.delegate = self
         scroll.panGestureRecognizer.require(toFail: videoSurface.touchOwnershipGestureRecognizer)
         view.addSubview(scroll); scroll.addSubview(stack)
         let preferredWidth = stack.widthAnchor.constraint(equalTo: scroll.frameLayoutGuide.widthAnchor, constant: -32)
@@ -2754,23 +2756,17 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         guard rideDashboard == nil, presentedViewController == nil, !finishingSessionLog else { return }
         startCodaMusicReceiver()
         let usesBrowser = outputMode == .browser
+        // 先校验、创建界面并开始渲染，再启动 receiver：确认回调到时
+        // rideDashboard 必须已存在，否则界面不弹、帧不发（0 FPS）。
+        let yadeaTarget = (yadeaAddressField.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        var yadeaLocal: String?
         if outputMode == .yadea {
-            let target = (yadeaAddressField.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             guard let local = ReceiverConfiguration.wifiIPv4Address(),
-                  !target.isEmpty || PxcConnection.gateway(for: local) != nil else {
+                  !yadeaTarget.isEmpty || PxcConnection.gateway(for: local) != nil else {
                 showDashboardStartError(CWL("请先加入仪表热点，并检查输出设置中的仪表 IP。"))
                 return
             }
-            let profile = activeYadeaProfile ?? selectedYadeaProfile
-            receiver.startYadeaDashboardOnly(
-                localAddress: local,
-                targetAddress: target,
-                keyMap: yadeaKeyMapValues(),
-                profile: profile,
-                displayArea: .saved(for: profile),
-                scalePercent: yadeaScalePercent,
-                verticalPercent: yadeaVerticalPercent
-            )
+            yadeaLocal = local
         } else if usesBrowser {
             guard browserAddress != nil else {
                 showDashboardStartError(CWL("请先连接 Wi-Fi。"))
@@ -2780,8 +2776,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
                 showDashboardStartError(error)
                 return
             }
-            guard let port = browserPort else { return }
-            receiver.startBrowserDashboardOnly(port: port, securePort: secureBrowserPort)
+            guard browserPort != nil else { return }
         } else {
             showDashboardStartError(CWL("请为骑行表盘选择雅迪仪表或浏览器输出。"))
             return
@@ -2822,6 +2817,20 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         // 不弹，但仪表帧必须照常发，否则协商成功也 0 FPS。
         dashboard.beginProjectionRendering()
         dashboard.updateStatus(usesBrowser ? (browserURL ?? "") : "骑行表盘运行中 · 点按预览或返回退出")
+        if outputMode == .yadea, let local = yadeaLocal {
+            let profile = activeYadeaProfile ?? selectedYadeaProfile
+            receiver.startYadeaDashboardOnly(
+                localAddress: local,
+                targetAddress: yadeaTarget,
+                keyMap: yadeaKeyMapValues(),
+                profile: profile,
+                displayArea: .saved(for: profile),
+                scalePercent: yadeaScalePercent,
+                verticalPercent: yadeaVerticalPercent
+            )
+        } else if usesBrowser, let port = browserPort {
+            receiver.startBrowserDashboardOnly(port: port, securePort: secureBrowserPort)
+        }
         if auto, !usesBrowser {
             // 自动路径先确认仪表连接再弹界面：握手不依赖表盘帧，
             // displayConfig 回调（协商成功或无回应 fallback）即确认。
@@ -2853,11 +2862,18 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             view.window == nil ? "主界面不在窗口" :
             UIApplication.shared.applicationState != .active ? "App 不在前台" : nil
         guard blockReason == nil, let dashboard = rideDashboard else {
-            log(CWL("自动投送表盘：界面暂未弹出（\(blockReason ?? "未知")），帧继续发送，回前台重试"))
+            log(CWL("自动投送表盘：界面暂未弹出（\(blockReason ?? "未知")），帧继续发送，稍后重试"))
+            if autoDashboardPresentRetries < 10 {
+                autoDashboardPresentRetries += 1
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
+                    self?.presentPendingAutoDashboardIfPossible()
+                }
+            }
             return
         }
         pendingAutoDashboardPresentation = false
         autoDashboardConfirmed = false
+        autoDashboardPresentRetries = 0
         autoDashboardConfirmTimeout?.cancel()
         autoDashboardConfirmTimeout = nil
         present(dashboard, animated: true)
@@ -2865,6 +2881,20 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
 
     private func showDashboardStartError(_ message: String) {
         alert(CWL("连接异常"), message)
+    }
+
+    // 投屏中滑动首页列表时降频表盘渲染，停手恢复，避免主线程被
+    // 10 FPS 渲染+编码占满导致滑动卡顿。
+    func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
+        rideDashboard?.setRenderThrottled(true)
+    }
+
+    func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {
+        if !decelerate { rideDashboard?.setRenderThrottled(false) }
+    }
+
+    func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) {
+        rideDashboard?.setRenderThrottled(false)
     }
 
     private func closeRideDashboard(manual: Bool = false, completion: (() -> Void)? = nil) {

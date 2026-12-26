@@ -656,6 +656,8 @@ final class DashboardViewController: UIViewController, CLLocationManagerDelegate
     private var switcherVisibleUntil: TimeInterval = 0
     private var projectionStatus = "正在准备仪表投屏"
     private var frameTimer: Timer?
+    private var renderThrottled = false
+    private var lastThrottledRenderUptime: TimeInterval = 0
     private var lastPreviewUpdateUptime: TimeInterval = 0
     private var tripStartedAt: TimeInterval?
     private var lastFix: CLLocation?
@@ -1179,6 +1181,13 @@ final class DashboardViewController: UIViewController, CLLocationManagerDelegate
 
     /// 投屏开始即渲染发帧，不等界面 present。手动路径 present 后
     /// viewDidAppear 的 startUpdates 因 frameTimer 已存在自然幂等。
+    /// 首页列表滑动期间降频到约 2 FPS，停手恢复；仪表帧短暂降频
+    /// 换滑动流畅，停手后下一帧即恢复 10 FPS。
+    func setRenderThrottled(_ throttled: Bool) {
+        renderThrottled = throttled
+        if !throttled { lastRenderKey = nil; renderFrame() }
+    }
+
     func beginProjectionRendering() {
         guard !isStopped else { return }
         projectionRendering = true
@@ -1609,6 +1618,11 @@ final class DashboardViewController: UIViewController, CLLocationManagerDelegate
 
     private func renderFrame() {
         guard !isStopped, frameTimer != nil, let tripStartedAt else { return }
+        if renderThrottled {
+            let uptime = ProcessInfo.processInfo.systemUptime
+            guard uptime - lastThrottledRenderUptime >= 0.5 else { return }
+            lastThrottledRenderUptime = uptime
+        }
         let now = Date()
         // Take a single snapshot so speed, turn instructions and the map expire together.
         let lastFix = usableFix(at: now)

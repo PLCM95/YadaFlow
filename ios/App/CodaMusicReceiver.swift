@@ -11,13 +11,33 @@ import UIKit
 final class CodaMusicReceiver {
     static let shared = CodaMusicReceiver()
 
+    /// Coda sends trackID as a JSON number; accept number or string so a
+    /// type mismatch never drops the whole state packet (bye has no
+    /// trackID, which is why only bye used to get through).
+    private struct FlexibleID: Decodable {
+        let value: String
+        init(from decoder: Decoder) throws {
+            let container = try decoder.singleValueContainer()
+            if let number = try? container.decode(Int64.self) {
+                value = String(number)
+            } else if let text = try? container.decode(String.self) {
+                value = text
+            } else {
+                throw DecodingError.typeMismatch(
+                    String.self,
+                    DecodingError.Context(codingPath: decoder.codingPath,
+                                          debugDescription: "trackID must be number or string"))
+            }
+        }
+    }
+
     private struct Packet: Decodable {
         let magic: String
         let v: Int
         let session: String
         let seq: Int
         let type: String
-        let trackID: String?
+        let trackID: FlexibleID?
         let title: String?
         let artist: String?
         let album: String?
@@ -119,7 +139,7 @@ final class CodaMusicReceiver {
             return
         }
         guard packet.type == "state",
-              let trackID = packet.trackID, let title = packet.title else { return }
+              let trackID = packet.trackID?.value, let title = packet.title else { return }
         if state?.trackID != trackID {
             onLog?("Coda 音乐卡：收到推送《\(title)》")
         }
