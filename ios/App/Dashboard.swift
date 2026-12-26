@@ -942,10 +942,17 @@ final class DashboardViewController: UIViewController, CLLocationManagerDelegate
         let duration: TimeInterval
         let isPlaying: Bool
         var sourceName: String = "Apple Music"
+        var lyric: String? = nil
+        /// 音乐卡副文本：有歌词行显示歌词，无歌词回退歌手。
+        /// 各样式（M Power 大/小卡、领航、F1）共用，避免逐卡漏接。
+        var displaySecondary: String {
+            if let lyric, !lyric.isEmpty { return lyric }
+            return artist
+        }
         var cacheKey: String {
             let safeElapsed = elapsed.isFinite ? Int(max(0, min(elapsed, 86_400))) : 0
             let safeDuration = duration.isFinite ? Int(max(0, min(duration, 86_400))) : 0
-            return "\(title)|\(artist)|\(safeElapsed)|\(safeDuration)|\(isPlaying ? 1 : 0)|\(sourceName)|\(artwork == nil ? 0 : 1)"
+            return "\(title)|\(artist)|\(safeElapsed)|\(safeDuration)|\(isPlaying ? 1 : 0)|\(sourceName)|\(artwork == nil ? 0 : 1)|\(lyric ?? "")"
         }
     }
 
@@ -1005,16 +1012,11 @@ final class DashboardViewController: UIViewController, CLLocationManagerDelegate
         guard let item = player.nowPlayingItem else { return nil }
         let title = item.title ?? "正在播放"
         let artist = item.artist ?? item.albumTitle ?? "Apple Music"
-        let secondaryText: String
-        if instrumentProfile.isWide, item.mediaType.contains(.music), item.persistentID != 0 {
-            if cachedLyric?.id != item.persistentID {
-                let line = item.lyrics?.split(whereSeparator: \.isNewline).lazy
-                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.first { !$0.isEmpty }
-                cachedLyric = (item.persistentID, line)
-            }
-            secondaryText = cachedLyric?.line ?? artist
-        } else {
-            secondaryText = artist
+        if instrumentProfile.isWide, item.mediaType.contains(.music), item.persistentID != 0,
+           cachedLyric?.id != item.persistentID {
+            let line = item.lyrics?.split(whereSeparator: \.isNewline).lazy
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.first { !$0.isEmpty }
+            cachedLyric = (item.persistentID, line)
         }
         let rawDuration = item.playbackDuration
         let duration: TimeInterval = (rawDuration.isFinite && rawDuration > 0) ? min(rawDuration, 86_400) : 0
@@ -1022,9 +1024,10 @@ final class DashboardViewController: UIViewController, CLLocationManagerDelegate
         let safeElapsed: TimeInterval = (rawElapsed.isFinite && rawElapsed > 0) ? min(rawElapsed, 86_400) : 0
         let elapsed = duration > 0 ? min(safeElapsed, duration) : safeElapsed
         let artwork = item.artwork?.image(at: CGSize(width: 128, height: 128))
-        return MediaSnapshot(title: title, artist: secondaryText, artwork: artwork,
+        return MediaSnapshot(title: title, artist: artist, artwork: artwork,
                              elapsed: elapsed, duration: duration,
-                             isPlaying: player.playbackState == .playing)
+                             isPlaying: player.playbackState == .playing,
+                             lyric: instrumentProfile.isWide ? cachedLyric?.line : nil)
     }
 
     private func updateTelemetryAndAccel(now: TimeInterval, speedKmh: Double, speedValid: Bool, bms: ANTBMSReading?) {
@@ -1810,7 +1813,7 @@ final class DashboardViewController: UIViewController, CLLocationManagerDelegate
                     guidance: navigation.destination == nil ? nil : guidance,
                     route: navigationMap,
                     media: mediaSnap,
-                    mediaLyric: cachedLyric?.line,
+                    mediaLyric: mediaSnap?.lyric,
                     stopped: trackStopped,
                     sparklineSamples: trackSparklineSamples
                 )
@@ -2744,7 +2747,7 @@ final class DashboardViewController: UIViewController, CLLocationManagerDelegate
         drawMusicArtwork(in: g, rect: coverRect, cornerRadius: 14, artwork: media?.artwork, palette: palette)
 
         let title = media?.title ?? "等待 Apple Music"
-        let artist = media?.artist ?? "仅支持 Apple Music 同步"
+        let artist = media?.displaySecondary ?? "仅支持 Apple Music 同步"
         drawTruncated(title, in: CGRect(x: rect.minX + 16, y: rect.minY + 158, width: rect.width - 32, height: 20),
                       font: roundedFont(size: 15, weight: .bold), color: palette.paper, alignment: .center)
         drawTruncated(artist, in: CGRect(x: rect.minX + 16, y: rect.minY + 180, width: rect.width - 32, height: 16),
@@ -2829,7 +2832,7 @@ final class DashboardViewController: UIViewController, CLLocationManagerDelegate
             let tw = safeRight - tx - (notched ? 0 : 12)
             let lowerWidth = rect.maxX - tx - 12
             let title = media?.title ?? "等待播放"
-            let artist = media?.artist ?? "仅支持 Apple Music"
+            let artist = media?.displaySecondary ?? "仅支持 Apple Music"
             let timeStr = media != nil ? "\(Self.formatMediaTime(media!.elapsed)) / \(Self.formatMediaTime(media!.duration))" : "00:00 / 00:00"
             Self.drawTruncated(title, in: CGRect(x: tx, y: rect.minY + 18, width: tw, height: 22),
                                font: Self.roundedFont(size: 16, weight: .bold), color: palette.paper)

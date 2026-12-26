@@ -188,12 +188,11 @@ final class CodaMusicReceiver {
             guard now - state.receivedAt <= timeout else { return nil }
             var elapsed = state.elapsed + max(0, now - state.ts) * state.rate
             if state.duration > 0 { elapsed = min(elapsed, state.duration) }
-            let secondary = isWide ? (state.lyric ?? state.artist) : state.artist
             let artwork = coverCache?.trackID == state.trackID ? coverCache?.image : nil
             return DashboardViewController.MediaSnapshot(
-                title: state.title, artist: secondary, artwork: artwork,
+                title: state.title, artist: state.artist, artwork: artwork,
                 elapsed: elapsed, duration: state.duration,
-                isPlaying: state.playing, sourceName: "Coda")
+                isPlaying: state.playing, sourceName: "Coda", lyric: state.lyric)
         }
     }
 }
