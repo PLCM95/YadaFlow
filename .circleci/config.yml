@@ -49,15 +49,15 @@ jobs:
 
       - store_artifacts:
           path: build/YadaFlow-unsigned.ipa
-          destination: ipa
+          destination: ipa/YadaFlow-unsigned.ipa
 
       - store_artifacts:
           path: build/YadaFlow-unsigned.ipa.sha256
-          destination: ipa
+          destination: ipa/YadaFlow-unsigned.ipa.sha256
 
       - store_artifacts:
           path: xcodebuild.log
-          destination: logs
+          destination: logs/xcodebuild.log
           when: always
 
 workflows:
