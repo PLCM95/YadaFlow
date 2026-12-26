@@ -671,6 +671,9 @@ final class DashboardViewController: UIViewController, CLLocationManagerDelegate
     private var lastRenderKey: String?
     private var locationIssue: String?
     private var isVisible = false
+    /// 投屏渲染与界面 present 解耦：自动投送确认前/被 guard 拦下时界面
+    /// 可能永不出现，但仪表帧必须照常发，否则发送 0 FPS。
+    private var projectionRendering = false
     private var isStopped = false
     private var didRequestLocation = false
     private var isLocating = false
@@ -1170,7 +1173,16 @@ final class DashboardViewController: UIViewController, CLLocationManagerDelegate
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
         isVisible = false
-        endUpdates()
+        // 投屏中界面被盖住/未 present 不停帧；停止走 endProjectionSession。
+        if !projectionRendering { endUpdates() }
+    }
+
+    /// 投屏开始即渲染发帧，不等界面 present。手动路径 present 后
+    /// viewDidAppear 的 startUpdates 因 frameTimer 已存在自然幂等。
+    func beginProjectionRendering() {
+        guard !isStopped else { return }
+        projectionRendering = true
+        startUpdates()
     }
 
     func updateStatus(_ message: String) {
@@ -1181,7 +1193,7 @@ final class DashboardViewController: UIViewController, CLLocationManagerDelegate
     }
 
     @objc private func appDidBecomeActive(_ notification: Notification) {
-        guard isVisible, !isStopped else { return }
+        guard isVisible || projectionRendering, !isStopped else { return }
         guard frameTimer != nil else { startUpdates(); return }
         // A lock/unlock does not recreate the controller or its existing timer.
         updateLocationAuthorization()
@@ -1190,7 +1202,9 @@ final class DashboardViewController: UIViewController, CLLocationManagerDelegate
     }
 
     private func startUpdates() {
-        guard isVisible, !isStopped, frameTimer == nil,
+        // applicationState guard 保留：后台不启动定位/不弹授权框，
+        // 回前台由 appDidBecomeActive 补启动。
+        guard isVisible || projectionRendering, !isStopped, frameTimer == nil,
               UIApplication.shared.applicationState == .active else { return }
         if tripStartedAt == nil {
             tripStartedAt = ProcessInfo.processInfo.systemUptime
@@ -1256,6 +1270,7 @@ final class DashboardViewController: UIViewController, CLLocationManagerDelegate
     func endProjectionSession() {
         guard !isStopped else { return }
         isStopped = true
+        projectionRendering = false
         navigationSearch?.cancel()
         navigation.stop()
         endUpdates()

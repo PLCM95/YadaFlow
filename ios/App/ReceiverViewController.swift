@@ -2818,6 +2818,9 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         )
         rideDashboard = dashboard
         dashboard.modalPresentationStyle = .fullScreen
+        // 渲染与 present 解耦：自动路径确认前/被 guard 拦下时界面可能
+        // 不弹，但仪表帧必须照常发，否则协商成功也 0 FPS。
+        dashboard.beginProjectionRendering()
         dashboard.updateStatus(usesBrowser ? (browserURL ?? "") : "骑行表盘运行中 · 点按预览或返回退出")
         if auto, !usesBrowser {
             // 自动路径先确认仪表连接再弹界面：握手不依赖表盘帧，
@@ -2842,10 +2845,17 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
 
     /// 自动表盘已确认连接且 App 在前台、界面可弹时才 present。
     private func presentPendingAutoDashboardIfPossible() {
-        guard pendingAutoDashboardPresentation, autoDashboardConfirmed,
-              standaloneDashboardRunning, let dashboard = rideDashboard,
-              presentedViewController == nil, view.window != nil,
-              UIApplication.shared.applicationState == .active else { return }
+        guard pendingAutoDashboardPresentation, autoDashboardConfirmed else { return }
+        let blockReason: String? =
+            !standaloneDashboardRunning ? "表盘未运行" :
+            rideDashboard == nil ? "表盘界面不存在" :
+            presentedViewController != nil ? "已有界面呈现" :
+            view.window == nil ? "主界面不在窗口" :
+            UIApplication.shared.applicationState != .active ? "App 不在前台" : nil
+        guard blockReason == nil, let dashboard = rideDashboard else {
+            log(CWL("自动投送表盘：界面暂未弹出（\(blockReason ?? "未知")），帧继续发送，回前台重试"))
+            return
+        }
         pendingAutoDashboardPresentation = false
         autoDashboardConfirmed = false
         autoDashboardConfirmTimeout?.cancel()
@@ -2869,7 +2879,19 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         autoDashboardConfirmTimeout = nil
         pendingAutoDashboardPresentation = false
         autoDashboardConfirmed = false
-        guard let rideDashboard else { return }
+        guard let rideDashboard else {
+            // rideDashboard 已 nil 但 standalone 标志还在（自动路径确认前
+            // 关闭/竞态）：仍须完整收尾，否则停止按钮永远无效、界面卡死。
+            if standaloneDashboardRunning {
+                standaloneDashboardRunning = false
+                activeYadeaProfile = nil
+                refreshYadeaSizeLabel()
+                receiver.stop()
+            }
+            refreshHomeReadinessUI()
+            completion?()
+            return
+        }
         rideDashboard.endProjectionSession()
         receiver.displayYadeaDashboard(nil)
         if standaloneDashboardRunning {
