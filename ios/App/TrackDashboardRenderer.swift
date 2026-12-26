@@ -1675,7 +1675,7 @@ final class TrackDashboardRenderer {
         g.setFillColor(palette.ink.withAlphaComponent(0.12).cgColor)
         g.fillEllipse(in: CGRect(x: card.maxX - 48, y: card.minY + 20, width: 32, height: 32))
         symbol(media.isPlaying ? "pause.fill" : "play.fill", in: CGRect(x: card.maxX - 42, y: card.minY + 26, width: 20, height: 20), size: 16)
-        text("Apple Music", x: card.maxX - 16, baseline: card.minY + 110, font: upright(12), color: palette.dim, alignment: .right)
+        text(media.sourceName, x: card.maxX - 16, baseline: card.minY + 110, font: upright(12), color: palette.dim, alignment: .right)
         fitted(media.title, rect: CGRect(x: px, y: card.minY + 126, width: innerW, height: 28), font: .systemFont(ofSize: 22, weight: .bold))
         let subText = (lyric?.isEmpty == false) ? lyric! : media.artist
         fitted(subText, rect: CGRect(x: px, y: card.minY + 158, width: innerW, height: 20), font: .systemFont(ofSize: 15, weight: .semibold), color: palette.secondary)

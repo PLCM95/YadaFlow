@@ -941,10 +941,11 @@ final class DashboardViewController: UIViewController, CLLocationManagerDelegate
         let elapsed: TimeInterval
         let duration: TimeInterval
         let isPlaying: Bool
+        var sourceName: String = "Apple Music"
         var cacheKey: String {
             let safeElapsed = elapsed.isFinite ? Int(max(0, min(elapsed, 86_400))) : 0
             let safeDuration = duration.isFinite ? Int(max(0, min(duration, 86_400))) : 0
-            return "\(title)|\(artist)|\(safeElapsed)|\(safeDuration)|\(isPlaying ? 1 : 0)"
+            return "\(title)|\(artist)|\(safeElapsed)|\(safeDuration)|\(isPlaying ? 1 : 0)|\(sourceName)|\(artwork == nil ? 0 : 1)"
         }
     }
 

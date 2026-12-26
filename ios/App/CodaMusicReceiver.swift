@@ -146,10 +146,16 @@ final class CodaMusicReceiver {
         if state?.trackID != trackID {
             coverCache = nil
         }
-        if let cover = packet.cover,
-           let coverData = Data(base64Encoded: cover),
-           let image = UIImage(data: coverData) {
-            coverCache = (trackID, image)
+        if let cover = packet.cover {
+            if let coverData = Data(base64Encoded: cover),
+               let image = UIImage(data: coverData) {
+                if coverCache?.trackID != trackID {
+                    onLog?("Coda 音乐卡：收到封面《\(title)》（\(coverData.count) 字节）")
+                }
+                coverCache = (trackID, image)
+            } else {
+                onLog?("Coda 音乐卡：封面解码失败《\(title)》（base64 \(cover.count) 字符）")
+            }
         }
         state = State(
             trackID: trackID,
@@ -187,7 +193,7 @@ final class CodaMusicReceiver {
             return DashboardViewController.MediaSnapshot(
                 title: state.title, artist: secondary, artwork: artwork,
                 elapsed: elapsed, duration: state.duration,
-                isPlaying: state.playing)
+                isPlaying: state.playing, sourceName: "Coda")
         }
     }
 }

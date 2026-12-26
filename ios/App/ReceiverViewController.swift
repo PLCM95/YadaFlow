@@ -876,7 +876,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate,
     /// TDSWiFiNameDetection），没连上直接放弃——不等待、不唤醒、不弹框，
     /// 也不标记已尝试，后续触发还能生效。检查是异步的，回来后复核
     /// 代次与全部状态，任一变化就放弃。
-    private func attemptAutoDashboard(force: Bool, thenCarPlayFallback: Bool) {
+    private func attemptAutoDashboard(force: Bool, thenCarPlayFallback: Bool, retryCount: Int = 0) {
         // 手动退出抑制：本 Wi-Fi 会话内不自动投表盘；网关变了（断开重连/
         // 换网络）抑制自动失效。双开关都开时被抑制则穿透到 CarPlay 自动
         // 连接，两个开关独立，手动关表盘不等于拒绝 CarPlay。
@@ -941,7 +941,17 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate,
                     wifiReason = "未连 Wi-Fi 或未分配 IP"
                 }
                 self.log("自动投送表盘：不自动连接（\(wifiReason)）")
-                if thenCarPlayFallback { self.attemptAutoCarPlay(force: false) }
+                // 冷启动时网关/IP 可能还没就绪：有限重试（2 秒一次、最多 8 次），
+                // 不被本前台周期标记挡死；手动退出抑制在入口复核，语义不变。
+                if retryCount < 8 {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
+                        self?.attemptAutoDashboard(force: force,
+                                                   thenCarPlayFallback: thenCarPlayFallback,
+                                                   retryCount: retryCount + 1)
+                    }
+                } else if thenCarPlayFallback {
+                    self.attemptAutoCarPlay(force: false)
+                }
                 return
             }
             self.log(CWL("上车自动连接：自动投送骑行表盘"))
