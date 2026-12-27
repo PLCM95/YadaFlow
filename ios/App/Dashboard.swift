@@ -1812,7 +1812,7 @@ final class DashboardViewController: UIViewController, CLLocationManagerDelegate
         let nativeLayout = style == .navFirst
         renderQueue.async { [weak self] in
         guard let self else { return }
-        let image = frameRenderer.image { context in
+        let image = frameRenderer.image { [self] context in
             let g = context.cgContext
             let profile = instrumentProfile
             if style == .navFirst {
