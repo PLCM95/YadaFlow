@@ -1857,7 +1857,7 @@ final class DashboardViewController: UIViewController, CLLocationManagerDelegate
                     sprint050: sprint,
                     sprint030: self.accel30.phase == .ready ? self.accel30.bestSeconds : self.accel30.elapsedSeconds,
                     liveG: self.smoothedG,
-                    self.peakG: self.peakG,
+                    peakG: self.peakG,
                     whPerKm: self.emaWhPerKm > 0 ? self.emaWhPerKm : nil,
                     battery: bms,
                     altitudeText: altitudeText,
@@ -2091,7 +2091,7 @@ final class DashboardViewController: UIViewController, CLLocationManagerDelegate
             let centerBatteryPercent = bms?.reportedCharge ?? (phoneBattery >= 0 ? phoneBattery : nil)
             self.drawRideStage(in: g, palette: palette, guidance: guidance,
                           mapSnapshot: navigationMap, courseDegrees: courseDegrees,
-                          headingText: headingText, gpsTag: gpsTag, self.rideTrail: trailPoints,
+                          headingText: headingText, gpsTag: gpsTag, rideTrail: trailPoints,
                           currentKmh: currentKmh,
                           speed: reading.speed, speedValid: reading.valid, progress: progress,
                           inRedZone: inRedZone, inAmberZone: inAmberZone,
