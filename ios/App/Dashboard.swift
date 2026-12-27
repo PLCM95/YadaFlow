@@ -944,10 +944,8 @@ final class DashboardViewController: UIViewController, CLLocationManagerDelegate
         /// 音乐卡主文本（同 Coda 锁屏歌词）：有歌词行显示歌词，
         /// 没歌词/间奏回歌名。各样式（M Power 大/小卡、领航、F1）
         /// 共用，避免逐卡漏接。F1 的歌词开关在渲染处门控。
-        var displayPrimary: String {
-            if let lyric, !lyric.isEmpty { return lyric }
-            return title
-        }
+        /// 歌名+歌手（同锁屏，sun 定版）；歌词不再顶替歌名。
+        var displayPrimary: String { title }
         /// 音乐卡副文本：始终歌手，不再被歌词顶替。
         var displaySecondary: String { artist }
         var cacheKey: String {
@@ -2837,11 +2835,32 @@ final class DashboardViewController: UIViewController, CLLocationManagerDelegate
         clip.stroke()
     }
 
+    /// Fits: draw as before. Overflow: marquee scroll driven by wall
+    /// clock (not frame count), so progress refreshes never restart it.
+    /// Cycle: hold 1.5s, scroll at 30pt/s, hold, repeat.
     private static func drawTruncated(_ text: String, in rect: CGRect, font: UIFont, color: UIColor, alignment: NSTextAlignment = .left) {
-        let style = NSMutableParagraphStyle()
-        style.alignment = alignment
-        style.lineBreakMode = .byTruncatingTail
-        (text as NSString).draw(in: rect, withAttributes: [.font: font, .foregroundColor: color, .paragraphStyle: style])
+        let attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: color]
+        let textWidth = (text as NSString).size(withAttributes: attrs).width
+        guard textWidth > rect.width else {
+            let style = NSMutableParagraphStyle()
+            style.alignment = alignment
+            style.lineBreakMode = .byTruncatingTail
+            var a = attrs; a[.paragraphStyle] = style
+            (text as NSString).draw(in: rect, withAttributes: a)
+            return
+        }
+        let gap: CGFloat = 36
+        let travel = textWidth + gap
+        let scrollTime = Double(travel) / 30
+        let cycle = 1.5 + scrollTime + 1.5
+        let t = ProcessInfo.processInfo.systemUptime.truncatingRemainder(dividingBy: cycle)
+        let offset: CGFloat = t < 1.5 ? 0 : t < 1.5 + scrollTime ? CGFloat((t - 1.5) * 30) : travel
+        guard let g = UIGraphicsGetCurrentContext() else { return }
+        g.saveGState()
+        g.clip(to: rect)
+        (text as NSString).draw(at: CGPoint(x: rect.minX - offset, y: rect.minY), withAttributes: attrs)
+        (text as NSString).draw(at: CGPoint(x: rect.minX - offset + travel, y: rect.minY), withAttributes: attrs)
+        g.restoreGState()
     }
 
     // MARK: - Half Widgets (222x121)

@@ -1678,7 +1678,7 @@ final class TrackDashboardRenderer {
         text(media.sourceName, x: card.maxX - 16, baseline: card.minY + 110, font: upright(12), color: palette.dim, alignment: .right)
         // 同 Coda 锁屏歌词：主文本显示歌词行，没歌词/间奏回歌名；
         // lyric 已由 showMusicLyrics 开关门控，关时为 nil 即歌名+歌手。
-        let primaryText = (lyric?.isEmpty == false) ? lyric! : media.title
+        let primaryText = media.title // 歌名+歌手（sun 定版），歌词不顶替
         fitted(primaryText, rect: CGRect(x: px, y: card.minY + 126, width: innerW, height: 28), font: .systemFont(ofSize: 22, weight: .bold))
         fitted(media.displaySecondary, rect: CGRect(x: px, y: card.minY + 158, width: innerW, height: 20), font: .systemFont(ofSize: 15, weight: .semibold), color: palette.secondary)
         progressBar(g, x: px, y: card.minY + 188, width: innerW, fraction: fraction)
@@ -1900,12 +1900,31 @@ final class TrackDashboardRenderer {
                                   withAttributes: attributes(for: styled, color: color ?? palette.ink))
     }
 
+    /// Overflow marquee, wall-clock driven (progress refresh cannot
+    /// restart it): hold 1.5s, scroll 30pt/s, hold, repeat.
     private func fitted(_ string: String, rect: CGRect, font: UIFont, color: UIColor? = nil,
                         alignment: NSTextAlignment = .left) {
-        let style = NSMutableParagraphStyle()
-        style.alignment = alignment
-        style.lineBreakMode = .byTruncatingTail
-        (string as NSString).draw(in: rect, withAttributes: [.font: font, .foregroundColor: color ?? palette.ink, .paragraphStyle: style])
+        let attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: color ?? palette.ink]
+        let textWidth = (string as NSString).size(withAttributes: attrs).width
+        guard textWidth > rect.width else {
+            let style = NSMutableParagraphStyle()
+            style.alignment = alignment
+            style.lineBreakMode = .byTruncatingTail
+            var a = attrs; a[.paragraphStyle] = style
+            (string as NSString).draw(in: rect, withAttributes: a)
+            return
+        }
+        let travel = textWidth + 36
+        let scrollTime = Double(travel) / 30
+        let cycle = 1.5 + scrollTime + 1.5
+        let t = ProcessInfo.processInfo.systemUptime.truncatingRemainder(dividingBy: cycle)
+        let offset: CGFloat = t < 1.5 ? 0 : t < 1.5 + scrollTime ? CGFloat((t - 1.5) * 30) : travel
+        guard let g = UIGraphicsGetCurrentContext() else { return }
+        g.saveGState()
+        g.clip(to: rect)
+        (string as NSString).draw(at: CGPoint(x: rect.minX - offset, y: rect.minY), withAttributes: attrs)
+        (string as NSString).draw(at: CGPoint(x: rect.minX - offset + travel, y: rect.minY), withAttributes: attrs)
+        g.restoreGState()
     }
 
     private func value(_ number: String, unit: String, x: CGFloat, baseline: CGFloat, size: CGFloat,

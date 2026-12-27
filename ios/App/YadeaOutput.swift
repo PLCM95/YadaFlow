@@ -147,6 +147,10 @@ final class YadeaOutput {
         private var localAddress = ""
         private var targetAddress = ""
         private var reconnectDeadline: TimeInterval?
+        /// Bumped on every teardown/reconnect; stale retry/timer
+        /// callbacks from a dead connection must not tear down the new one.
+        private var connectionGeneration = 0
+        private var reconnectAttempt = 0
         private var reopenedImageChannel = false
         private var reportedReady = false
         /// 缓冲里拼不出帧、又一直等不到新字节时的连续等待次数（超过就按垃圾字节处理）。
@@ -279,7 +283,7 @@ final class YadeaOutput {
                 self.timer = timer
                 timer.resume()
             } catch {
-                if reconnectDeadline != nil { reconnectControl(after: error) }
+                if reconnectDeadline != nil { reconnectAttempt += 1; reconnectControl(after: error) }
                 else { fail(error) }
             }
         }
@@ -371,7 +375,7 @@ final class YadeaOutput {
                     beginRunning(now: now)
                 }
             case .running:
-                if reconnectDeadline != nil, now - negotiatedAt >= 20 { reconnectDeadline = nil }
+                if reconnectDeadline != nil, now - negotiatedAt >= 20 { reconnectDeadline = nil; reconnectAttempt = 0 }
                 // 投屏期间也要持续收包：仪表可能在此时上报按键（车把按键 → CarPlay）。
                 guard drainIncoming() else { return }
                 runFrameAndHeartbeat(now: now)
@@ -396,6 +400,7 @@ final class YadeaOutput {
         }
 
         private func reconnectControl(after error: Error) {
+            connectionGeneration += 1
             timer?.cancel()
             timer = nil
             stopHeartbeatTimer()
@@ -403,21 +408,26 @@ final class YadeaOutput {
             lock.withLock { tcp = nil }
             udp = nil
             rxBuffer.removeAll()
+            cachedJPEG = nil
+            fresh = true
             stallWaits = 0
             lastWaitSize = 0
             let firstAttempt = reconnectDeadline == nil
             if firstAttempt {
-                reconnectDeadline = ProcessInfo.processInfo.systemUptime + 30
+                reconnectDeadline = ProcessInfo.processInfo.systemUptime + 600
                 onLog("雅迪连接中断，等待仪表 Wi-Fi 恢复：\(error.localizedDescription)")
             }
             phase = .connecting
             report("正在等待雅迪仪表 Wi-Fi 恢复…")
-            retryControl(after: error, delay: firstAttempt ? 0 : 0.5)
+            let backoff: [TimeInterval] = [1, 2, 4, 8, 15, 30]
+            retryControl(after: error, delay: firstAttempt ? 1 : backoff[min(reconnectAttempt, backoff.count - 1)],
+                         generation: connectionGeneration)
         }
 
-        private func retryControl(after error: Error, delay: TimeInterval) {
+        private func retryControl(after error: Error, delay: TimeInterval, generation: Int) {
             queue.asyncAfter(deadline: .now() + delay) { [weak self] in
-                guard let self, self.active, let deadline = self.reconnectDeadline else { return }
+                guard let self, self.active, generation == self.connectionGeneration,
+                      let deadline = self.reconnectDeadline else { return }
                 guard ProcessInfo.processInfo.systemUptime < deadline else {
                     self.fail(error)
                     return
@@ -426,7 +436,11 @@ final class YadeaOutput {
                     self.onLog("雅迪 Wi-Fi 已有可用地址，重新建立控制和图片通道")
                     self.start(local, self.targetAddress)
                 } else {
-                    self.retryControl(after: error, delay: 0.25)
+                    self.reconnectAttempt += 1
+                    let backoff: [TimeInterval] = [1, 2, 4, 8, 15, 30]
+                    self.retryControl(after: error,
+                                      delay: backoff[min(self.reconnectAttempt, backoff.count - 1)],
+                                      generation: generation)
                 }
             }
         }

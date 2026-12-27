@@ -87,9 +87,9 @@ final class CodaMusicReceiver {
     private var state: State?
     private var coverCache: (trackID: String, image: UIImage)?
     private var activeSource: ActiveSource = .none
-    /// Last valid Coda packet (state or bye), for TTL unlock when Coda
-    /// dies without bye. Paused heartbeat (5s) keeps this fresh.
-    private var lastPacketAt: TimeInterval = 0
+    /// Recent covers by trackID: a state packet without cover (or a
+    /// return to a previous track) must not blank the artwork.
+    private var coverByTrack: [String: UIImage] = [:]
 
     private init() {}
 
@@ -149,14 +149,12 @@ final class CodaMusicReceiver {
         }
         guard packet.seq > lastSeq else { return }
         lastSeq = packet.seq
-        lastPacketAt = ProcessInfo.processInfo.systemUptime
         if packet.type == "bye" {
             // No info: card frame stays, content empties. The lock stays
             // on Coda (no Apple Music fallback) until Apple Music is
             // actually played or Coda pushes again.
             onLog?("Coda 音乐卡：收到 bye，卡片清空（不切 Apple Music）")
             state = nil
-            coverCache = nil
             if activeSource == .none { activeSource = .coda }
             return
         }
@@ -165,8 +163,8 @@ final class CodaMusicReceiver {
         if state?.trackID != trackID {
             onLog?("Coda 音乐卡：收到推送《\(title)》")
         }
-        if state?.trackID != trackID {
-            coverCache = nil
+        if coverCache?.trackID != trackID {
+            coverCache = coverByTrack[trackID].map { (trackID, $0) }
         }
         if let cover = packet.cover {
             if let coverData = Data(base64Encoded: cover),
@@ -175,6 +173,8 @@ final class CodaMusicReceiver {
                     onLog?("Coda 音乐卡：收到封面《\(title)》（\(coverData.count) 字节）")
                 }
                 coverCache = (trackID, image)
+                coverByTrack[trackID] = image
+                if coverByTrack.count > 8 { coverByTrack.removeValue(forKey: coverByTrack.keys.first ?? trackID) }
             } else {
                 onLog?("Coda 音乐卡：封面解码失败《\(title)》（base64 \(cover.count) 字符）")
             }
@@ -240,18 +240,8 @@ final class CodaMusicReceiver {
     func cardDecision(isWide: Bool) -> CardDecision {
         startIfNeeded()
         return queue.sync {
-            // TTL unlock: heartbeat fully stopped >60s (Coda killed,
-            // bye lost) releases the lock. Apple-playing is handled by
-            // the caller before this, so reaching here means Apple is
-            // not playing. Paused heartbeat keeps lastPacketAt fresh.
-            if activeSource == .coda, lastPacketAt > 0,
-               ProcessInfo.processInfo.systemUptime - lastPacketAt > 60 {
-                activeSource = .none
-                state = nil
-                coverCache = nil
-                onLog?("Coda 音乐卡：心跳中断超过 60 秒，解除来源锁定")
-                return .empty
-            }
+            // No TTL unlock (sun 定版): Coda paused/suspended stops
+            // heartbeating; lock holds indefinitely, never auto-switch.
             guard activeSource == .coda else { return .appleAllowed }
             guard let state else { return .empty }
             let now = ProcessInfo.processInfo.systemUptime
