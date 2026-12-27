@@ -1814,83 +1814,83 @@ final class DashboardViewController: UIViewController, CLLocationManagerDelegate
         guard let self else { return }
         let image = frameRenderer.image { [self] context in
             let g = context.cgContext
-            let profile = instrumentProfile
-            if style == .navFirst {
-                let consumption = navDistanceKm >= 0.1 && navEnergyWh > 0 ? navEnergyWh / navDistanceKm : nil
+            let profile = self.instrumentProfile
+            if self.style == .navFirst {
+                let consumption = self.navDistanceKm >= 0.1 && self.navEnergyWh > 0 ? self.navEnergyWh / self.navDistanceKm : nil
                 let frame = AeroNavDashboardRenderer.Frame(
-                    profile: profile, config: navConfig, light: appearance.isLight, time: nowUptime,
-                    speed: reading.kmh, needle: needleSpeed, actual: gps.kmh,
-                    limit: trackConfig.overspeedThreshold, parked: trackStopped && gps.valid,
+                    profile: profile, config: self.navConfig, light: appearance.isLight, time: nowUptime,
+                    speed: reading.kmh, needle: self.needleSpeed, actual: gps.kmh,
+                    limit: self.trackConfig.overspeedThreshold, parked: trackStopped && gps.valid,
                     fix: navigationFix, cue: guidance, route: navigationMap,
                     clock: clock, heading: navigationFix == nil ? nil : headingText,
-                    distance: tripMeters / 1000, elapsed: seconds, maximum: displayMaxSpeed,
-                    sprint: accel40.bestSeconds, forwardG: navMotion.forwardG ?? smoothedG,
+                    distance: self.tripMeters / 1000, elapsed: seconds, maximum: displayMaxSpeed,
+                    sprint: self.accel40.bestSeconds, forwardG: self.navMotion.forwardG ?? self.smoothedG,
                     bms: bms, whPerKm: consumption, media: mediaSnap)
-                navRenderer.draw(in: g, frame: frame)
+                self.navRenderer.draw(in: g, frame: frame)
                 if showSwitcher {
                     g.saveGState()
-                    let scale = min(outputSize.width / 800, outputSize.height / 480)
-                    g.translateBy(x: (outputSize.width - 800 * scale) / 2, y: (outputSize.height - 480 * scale) / 2)
+                    let scale = min(self.outputSize.width / 800, self.outputSize.height / 480)
+                    g.translateBy(x: (self.outputSize.width - 800 * scale) / 2, y: (self.outputSize.height - 480 * scale) / 2)
                     g.scaleBy(x: scale, y: scale)
-                    drawThemeSwitcherHUD(in: g, palette: appearance.isLight ? .light : .widgetDark)
+                    self.drawThemeSwitcherHUD(in: g, palette: appearance.isLight ? .light : .widgetDark)
                     g.restoreGState()
                 }
                 return
             }
-            if style == .track, let anim = trackAnimSnap {
+            if self.style == .track, let anim = trackAnimSnap {
                 let range = bms.flatMap { reading -> Double? in
                     guard let rem = reading.reportedRemaining, let volt = reading.reportedVoltage else { return nil }
-                    return min(max(rem * volt / max(8, emaWhPerKm), 0), 999.9)
+                    return min(max(rem * volt / max(8, self.emaWhPerKm), 0), 999.9)
                 }
-                let sprint = trackAnimator.bestSprint050 ?? (accel50.phase == .ready ? accel50.bestSeconds : accel50.elapsedSeconds)
+                let sprint = self.trackAnimator.bestSprint050 ?? (self.accel50.phase == .ready ? self.accel50.bestSeconds : self.accel50.elapsedSeconds)
                 let frame = TrackDashboardRenderer.Frame(
                     profile: profile,
-                    config: trackConfig,
+                    config: self.trackConfig,
                     anim: anim,
                     speed: gps.valid ? gps.kmh : nil,
                     displayedSpeed: reading.valid ? reading.speed : "--",
-                    scale: speedCap25Enabled ? 25 : max(Int(Self.scaleMaxSpeed), trackConfig.overspeedThreshold),
-                    distance: tripMeters / 1000,
+                    scale: self.speedCap25Enabled ? 25 : max(Int(Self.scaleMaxSpeed), self.trackConfig.overspeedThreshold),
+                    distance: self.tripMeters / 1000,
                     elapsed: seconds,
                     average: average,
                     maximum: displayMaxSpeed,
                     sprint050: sprint,
-                    sprint030: accel30.phase == .ready ? accel30.bestSeconds : accel30.elapsedSeconds,
-                    liveG: smoothedG,
-                    peakG: peakG,
-                    whPerKm: emaWhPerKm > 0 ? emaWhPerKm : nil,
+                    sprint030: self.accel30.phase == .ready ? self.accel30.bestSeconds : self.accel30.elapsedSeconds,
+                    liveG: self.smoothedG,
+                    self.peakG: self.peakG,
+                    whPerKm: self.emaWhPerKm > 0 ? self.emaWhPerKm : nil,
                     battery: bms,
                     altitudeText: altitudeText,
                     headingText: headingText,
                     clockText: clock,
                     phoneBattery: phoneBattery,
                     range: range,
-                    powerKW: emaPowerKW,
-                    currentA: emaCurrentA ?? bms?.reportedCurrent,
+                    powerKW: self.emaPowerKW,
+                    currentA: self.emaCurrentA ?? bms?.reportedCurrent,
                     weakGPS: weakTrackGPS,
-                    guidance: navigation.destination == nil ? nil : guidance,
+                    guidance: self.navigation.destination == nil ? nil : guidance,
                     route: navigationMap,
                     media: mediaSnap,
                     mediaLyric: mediaSnap?.lyric,
                     stopped: trackStopped,
-                    sparklineSamples: trackSparklineSamples
+                    sparklineSamples: self.trackSparklineSamples
                 )
-                trackRenderer.draw(in: g, frame: frame, isLight: appearance.isLight, streamAlpha: streamAlpha)
+                self.trackRenderer.draw(in: g, frame: frame, isLight: appearance.isLight, streamAlpha: streamAlpha)
                 if showSwitcher {
-                    drawThemeSwitcherHUD(in: g, palette: appearance.isLight ? .light : .widgetDark)
+                    self.drawThemeSwitcherHUD(in: g, palette: appearance.isLight ? .light : .widgetDark)
                 }
                 return
             }
 
             palette.background.setFill()
-            context.fill(CGRect(origin: .zero, size: outputSize))
+            context.fill(CGRect(origin: .zero, size: self.outputSize))
             if profile.isWide {
                 g.scaleBy(x: profile.scale, y: profile.scale)
                 g.translateBy(x: 0, y: -YadeaInstrumentProfile.instrumentTop)
             } else if profile == .fourThreeInch {
-                let scale = min(outputSize.width / Self.frameSize.width, outputSize.height / Self.frameSize.height)
-                g.translateBy(x: (outputSize.width - Self.frameSize.width * scale) / 2,
-                              y: (outputSize.height - Self.frameSize.height * scale) / 2)
+                let scale = min(self.outputSize.width / Self.frameSize.width, self.outputSize.height / Self.frameSize.height)
+                g.translateBy(x: (self.outputSize.width - Self.frameSize.width * scale) / 2,
+                              y: (self.outputSize.height - Self.frameSize.height * scale) / 2)
                 g.scaleBy(x: scale, y: scale)
             }
 
@@ -1902,12 +1902,12 @@ final class DashboardViewController: UIViewController, CLLocationManagerDelegate
             let red = palette.red
 
             let progress = CGFloat(needle ?? 0) / 720.0
-            let currentKmh = needleSpeed ?? 0
+            let currentKmh = self.needleSpeed ?? 0
             let inRedZone = reading.valid && currentKmh >= 40
             let inAmberZone = reading.valid && currentKmh >= 30 && !inRedZone
 
-            if style == .minimal {
-                drawMinimalDashboard(
+            if self.style == .minimal {
+                self.drawMinimalDashboard(
                     in: g,
                     palette: palette,
                     reading: (reading.speed, reading.status, reading.valid),
@@ -1924,7 +1924,7 @@ final class DashboardViewController: UIViewController, CLLocationManagerDelegate
                     bms: bms
                 )
                 if showSwitcher {
-                    drawThemeSwitcherHUD(in: g, palette: palette)
+                    self.drawThemeSwitcherHUD(in: g, palette: palette)
                 }
                 return
             }
@@ -2073,13 +2073,13 @@ final class DashboardViewController: UIViewController, CLLocationManagerDelegate
             context.fill(CGRect(x: 28, y: 114, width: headerRight - 28, height: 1))
 
             let power = bms?.reportedPower
-            let smoothedPowerKW = emaPowerKW ?? power.map { Double($0) / 1000 }
+            let smoothedPowerKW = self.emaPowerKW ?? power.map { Double($0) / 1000 }
             let courseDegrees: Double? = lastFix.flatMap { ($0.course >= 0 && $0.course <= 360) ? $0.course : nil }
             let trailPoints: [CGPoint] = {
-                guard let fix = lastFix, rideTrail.count >= 2 else { return [] }
+                guard let fix = lastFix, self.rideTrail.count >= 2 else { return [] }
                 let origin = AmapRideCoordinate(gps: fix.coordinate)
                 var pts: [CGPoint] = []
-                for loc in rideTrail {
+                for loc in self.rideTrail {
                     let off = AmapRideCoordinate(gps: loc.coordinate).offset(from: origin)
                     if hypot(off.x, off.y) <= 220 {
                         pts.append(CGPoint(x: off.x, y: off.y))
@@ -2089,13 +2089,13 @@ final class DashboardViewController: UIViewController, CLLocationManagerDelegate
                 return pts
             }()
             let centerBatteryPercent = bms?.reportedCharge ?? (phoneBattery >= 0 ? phoneBattery : nil)
-            drawRideStage(in: g, palette: palette, guidance: guidance,
+            self.drawRideStage(in: g, palette: palette, guidance: guidance,
                           mapSnapshot: navigationMap, courseDegrees: courseDegrees,
-                          headingText: headingText, gpsTag: gpsTag, rideTrail: trailPoints,
+                          headingText: headingText, gpsTag: gpsTag, self.rideTrail: trailPoints,
                           currentKmh: currentKmh,
                           speed: reading.speed, speedValid: reading.valid, progress: progress,
                           inRedZone: inRedZone, inAmberZone: inAmberZone,
-                          bms: bms, powerKW: smoothedPowerKW, currentA: emaCurrentA ?? bms?.reportedCurrent,
+                          bms: bms, powerKW: smoothedPowerKW, currentA: self.emaCurrentA ?? bms?.reportedCurrent,
                           centerBatteryPercent: centerBatteryPercent, media: mediaSnap)
 
             // MARK: 6. Bottom Twin Instrument Docks (Left X=28...336, Right X=464...772, Y=382...432, 8px buffer around X=344...456 P-gear hole)
@@ -2121,7 +2121,7 @@ final class DashboardViewController: UIViewController, CLLocationManagerDelegate
             }
 
             if showSwitcher {
-                drawThemeSwitcherHUD(in: g, palette: palette)
+                self.drawThemeSwitcherHUD(in: g, palette: palette)
             }
         }
 
