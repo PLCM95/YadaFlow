@@ -107,7 +107,8 @@ final class AeroNavDashboardRenderer {
     private enum Face { case body, number, badge, display }
 
     private func text(_ str: String, _ x: CGFloat, _ y: CGFloat, _ width: CGFloat, _ size: CGFloat,
-                      _ c: UIColor, _ face: Face = .body, _ align: NSTextAlignment = .center) {
+                      _ c: UIColor, _ face: Face = .body, _ align: NSTextAlignment = .center,
+                      marquee: Bool = false) {
         guard width > 1, !str.isEmpty else { return }
         let fallback = UIFont.systemFont(ofSize: size, weight: .heavy)
         let font: UIFont
@@ -131,7 +132,22 @@ final class AeroNavDashboardRenderer {
         }
         let height = ceil(font.lineHeight) + 2
         let rect = CGRect(x: x, y: (y - height / 2).rounded(), width: width, height: height)
-        (str.replacingOccurrences(of: "\n", with: " ") as NSString).draw(in: rect, withAttributes: attrs)
+        let clean = str.replacingOccurrences(of: "\n", with: " ")
+        let textWidth = (clean as NSString).size(withAttributes: attrs).width
+        if marquee, textWidth > rect.width, let g = UIGraphicsGetCurrentContext() {
+            // Overflow marquee, wall-clock driven like other styles.
+            let travel = textWidth + 36
+            let scrollTime = Double(travel) / 30
+            let cycle = 1.5 + scrollTime + 1.5
+            let t = ProcessInfo.processInfo.systemUptime.truncatingRemainder(dividingBy: cycle)
+            let offset: CGFloat = t < 1.5 ? 0 : t < 1.5 + scrollTime ? CGFloat((t - 1.5) * 30) : travel
+            g.saveGState(); g.clip(to: rect)
+            (clean as NSString).draw(at: CGPoint(x: rect.minX - offset, y: rect.minY), withAttributes: attrs)
+            (clean as NSString).draw(at: CGPoint(x: rect.minX - offset + travel, y: rect.minY), withAttributes: attrs)
+            g.restoreGState()
+        } else {
+            (clean as NSString).draw(in: rect, withAttributes: attrs)
+        }
     }
 
     private func icon(_ name: String, _ r: CGRect, _ c: UIColor) {
@@ -460,8 +476,8 @@ final class AeroNavDashboardRenderer {
         }
         text(kind.title, x + (music ? 22 : 0), r.minY + 15, w - (music ? 22 : 0), 12, sub, .body, .left)
         let size: CGFloat = music ? 18 : 24
-        text(item.value, x, r.midY - 1, w, size, ink, music ? .display : .number, .left)
-        text(item.detail, x, r.maxY - 18, w, 12, sub, .body, .left)
+        text(item.value, x, r.midY - 1, w, size, ink, music ? .display : .number, .left, marquee: music)
+        text(item.detail, x, r.maxY - 18, w, 12, sub, .body, .left, marquee: music)
         guard let ratio = item.ratio else { return }
         let track = CGRect(x: x, y: r.maxY - 8, width: w, height: 3)
         if kind == .accel {

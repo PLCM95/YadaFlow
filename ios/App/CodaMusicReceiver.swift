@@ -165,6 +165,9 @@ final class CodaMusicReceiver {
         }
         if coverCache?.trackID != trackID {
             coverCache = coverByTrack[trackID].map { (trackID, $0) }
+            if coverCache == nil, packet.cover == nil {
+                onLog?("Coda 音乐卡：切歌《\(title)》暂无封面，等待 Coda 补发")
+            }
         }
         if let cover = packet.cover {
             if let coverData = Data(base64Encoded: cover),

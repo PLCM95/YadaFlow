@@ -44,7 +44,7 @@ final class ANTBMSClient: NSObject, CBCentralManagerDelegate, CBPeripheralDelega
     private var channelAt: TimeInterval?
     private var lastValidAt: TimeInterval?
     private var retryDelay: TimeInterval = 2
-    private var disconnecting = Set<UUID>()
+    private var disconnecting: [UUID: TimeInterval] = [:] // id -> cancel time; callback may never arrive for a pending connect
     private var access: BMSAccessStore.Access?
     private(set) var status = "未连接 BMS"
     private(set) var sample: ANTBMSSample?
@@ -111,6 +111,7 @@ final class ANTBMSClient: NSObject, CBCentralManagerDelegate, CBPeripheralDelega
         guard !enabled else { return }
         enabled = true
         automaticReconnect = true
+        disconnecting.removeAll() // toggle off/on must be a clean slate
         if central == nil { central = CBCentralManager(delegate:self,queue:.main) }
         else if central?.state == .poweredOn { connectRememberedOrScan() }
         else { update("等待蓝牙可用", phase: .bluetoothUnavailable) }
@@ -163,7 +164,7 @@ final class ANTBMSClient: NSObject, CBCentralManagerDelegate, CBPeripheralDelega
     }
     func retry() {
         guard enabled else { start(); return }
-        automaticReconnect=true;retryDelay=2
+        automaticReconnect=true;retryDelay=2;disconnecting.removeAll()
         reconnectWork?.cancel();reconnectWork=nil;scanTimeout?.cancel();central?.stopScan();clearConnection()
         connectRememberedOrScan()
     }
@@ -245,7 +246,14 @@ final class ANTBMSClient: NSObject, CBCentralManagerDelegate, CBPeripheralDelega
             scanRequested=true;beginScan()
             return
         }
-        guard !disconnecting.contains(id) else{scheduleReconnect();return}
+        // A cancelled pending connect (walked out of range) may never
+        // deliver didDisconnect; an unexpired entry here deadlocked
+        // reconnect forever and toggling the switch could not clear
+        // it. Expire stale entries and connect anyway.
+        if let cancelledAt = disconnecting[id] {
+            if ProcessInfo.processInfo.systemUptime - cancelledAt < 5 { scheduleReconnect(); return }
+            disconnecting.removeValue(forKey: id)
+        }
         do {access=try BMSAccessStore.load(id)} catch {update(error.localizedDescription, phase: .needsAccess);return}
         if let target=discovered[id] ?? central.retrievePeripherals(withIdentifiers:[id]).first {
             central.stopScan();scanTimeout?.cancel();peripheral=target;target.delegate=self
@@ -306,7 +314,7 @@ final class ANTBMSClient: NSObject, CBCentralManagerDelegate, CBPeripheralDelega
     func centralManager(_ central:CBCentralManager,didFailToConnect item:CBPeripheral,error:Error?) {disconnected(item,"BMS 连接失败")}
     func centralManager(_ central:CBCentralManager,didDisconnectPeripheral item:CBPeripheral,error:Error?) {disconnected(item,"BMS 已断开")}
     private func disconnected(_ item:CBPeripheral,_ reason:String) {
-        if disconnecting.remove(item.identifier) != nil {if enabled,peripheral==nil{scheduleReconnect()};return}
+        if disconnecting.removeValue(forKey: item.identifier) != nil {if enabled,peripheral==nil{scheduleReconnect()};return}
         guard item === peripheral else{return}
         clearConnection();guard enabled else{return};update(reason+"，等待重连", phase: .reconnecting);scheduleReconnect()
     }
@@ -424,6 +432,17 @@ final class ANTBMSClient: NSObject, CBCentralManagerDelegate, CBPeripheralDelega
                 return
             }
         } else if let connectedAt,now-connectedAt>15{failConnection("BMS 服务发现或连接超时");return}
+        if let peripheral, peripheral.state == .disconnected, connectedAt == nil {
+            clearConnection(); scheduleReconnect(); return
+        }
+        // Self-heal: enabled + selected + no peripheral + nothing
+        // scheduled (e.g. scheduleReconnect was refused while
+        // Bluetooth was not poweredOn) must not sit dead forever.
+        if automaticReconnect, selectedID != nil, peripheral == nil,
+           reconnectWork == nil, !isScanning, central?.state == .poweredOn,
+           phase == .reconnecting || phase == .scanning {
+            scheduleReconnect()
+        }
         poll();onChange?()
     }
     private func poll() {
@@ -455,7 +474,7 @@ final class ANTBMSClient: NSObject, CBCentralManagerDelegate, CBPeripheralDelega
         links=[];linkIndex = -1;remainingServices=0;writePending=false;sendQueue=[];access=nil
         parser=BMSReadOnlyProtocol(family:.ant)
         previous?.delegate=nil
-        if let previous,previous.state != .disconnected{disconnecting.insert(previous.identifier);central?.cancelPeripheralConnection(previous)}
+        if let previous,previous.state != .disconnected{disconnecting[previous.identifier]=ProcessInfo.processInfo.systemUptime;central?.cancelPeripheralConnection(previous)}
     }
     private func scheduleReconnect(){
         guard enabled,automaticReconnect,selectedID != nil,reconnectWork==nil,central?.state == .poweredOn else{return}

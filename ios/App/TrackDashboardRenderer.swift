@@ -1678,7 +1678,7 @@ final class TrackDashboardRenderer {
         text(media.sourceName, x: card.maxX - 16, baseline: card.minY + 110, font: upright(12), color: palette.dim, alignment: .right)
         // 同 Coda 锁屏歌词：主文本显示歌词行，没歌词/间奏回歌名；
         // lyric 已由 showMusicLyrics 开关门控，关时为 nil 即歌名+歌手。
-        let primaryText = media.title // 歌名+歌手（sun 定版），歌词不顶替
+        let primaryText = (lyric?.isEmpty == false) ? lyric! : media.title // 主行歌词滚动，副行歌名-歌手滚动（sun 定版）
         fitted(primaryText, rect: CGRect(x: px, y: card.minY + 126, width: innerW, height: 28), font: .systemFont(ofSize: 22, weight: .bold))
         fitted(media.displaySecondary, rect: CGRect(x: px, y: card.minY + 158, width: innerW, height: 20), font: .systemFont(ofSize: 15, weight: .semibold), color: palette.secondary)
         progressBar(g, x: px, y: card.minY + 188, width: innerW, fraction: fraction)

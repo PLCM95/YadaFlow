@@ -677,6 +677,14 @@ final class DashboardViewController: UIViewController, CLLocationManagerDelegate
     /// 投屏渲染与界面 present 解耦：自动投送确认前/被 guard 拦下时界面
     /// 可能永不出现，但仪表帧必须照常发，否则发送 0 FPS。
     private var projectionRendering = false
+    /// Dashboard drawing (800x480, 10 FPS) runs on this serial queue,
+    /// not the main thread: settings scrolling was competing with
+    /// every frame's rasterization. Main thread only snapshots state
+    /// (above) and publishes the finished image. Coalescing: a frame
+    /// requested while one is drawing is dropped, the next timer
+    /// tick draws fresh state — latest wins, no backlog.
+    private let renderQueue = DispatchQueue(label: "yadaflow.dashboard.render", qos: .userInitiated)
+    private var renderInFlight = false
     private var isStopped = false
     private var didRequestLocation = false
     private var isLocating = false
@@ -944,10 +952,16 @@ final class DashboardViewController: UIViewController, CLLocationManagerDelegate
         /// 音乐卡主文本（同 Coda 锁屏歌词）：有歌词行显示歌词，
         /// 没歌词/间奏回歌名。各样式（M Power 大/小卡、领航、F1）
         /// 共用，避免逐卡漏接。F1 的歌词开关在渲染处门控。
-        /// 歌名+歌手（同锁屏，sun 定版）；歌词不再顶替歌名。
-        var displayPrimary: String { title }
-        /// 音乐卡副文本：始终歌手，不再被歌词顶替。
-        var displaySecondary: String { artist }
+        /// 主行歌词（sun 定版）：有歌词行显示歌词并滚动，
+        /// 没歌词/间奏回歌名。
+        var displayPrimary: String {
+            if let lyric, !lyric.isEmpty { return lyric }
+            return title
+        }
+        /// 副行歌名+歌手，过长滚动；无歌手只显示歌名。
+        var displaySecondary: String {
+            artist.isEmpty ? title : "\(title) - \(artist)"
+        }
         var cacheKey: String {
             let safeElapsed = elapsed.isFinite ? Int(max(0, min(elapsed, 86_400))) : 0
             let safeDuration = duration.isFinite ? Int(max(0, min(duration, 86_400))) : 0
@@ -1314,6 +1328,7 @@ final class DashboardViewController: UIViewController, CLLocationManagerDelegate
         guard !isStopped else { return }
         isStopped = true
         projectionRendering = false
+        renderQueue.sync {} // drain in-flight draw before teardown
         navigationSearch?.cancel()
         navigation.stop()
         endUpdates()
@@ -1789,8 +1804,15 @@ final class DashboardViewController: UIViewController, CLLocationManagerDelegate
             renderKey += "|\(Int(nowUptime * 10))"
         }
         if renderKey == lastRenderKey && (style != .track || (!trackConfig.performanceMode && !trackRenderer.isAnimatingOrTesting())) { return }
-
-        let image = renderer.image { context in
+        guard !renderInFlight else { return }
+        renderInFlight = true
+        lastRenderKey = renderKey
+        let frameRenderer = makeRenderer()
+        let deadline = RideFramePolicy.deadline(for: lastFix?.timestamp, now: now)
+        let nativeLayout = style == .navFirst
+        renderQueue.async { [weak self] in
+        guard let self else { return }
+        let image = frameRenderer.image { context in
             let g = context.cgContext
             let profile = instrumentProfile
             if style == .navFirst {
@@ -2103,22 +2125,25 @@ final class DashboardViewController: UIViewController, CLLocationManagerDelegate
             }
         }
 
-        // On-screen preview refreshes at ~1 FPS while projecting: the
-        // instrument still gets every frame via onFrame, but re-laying
-        // out the full-size preview at 10 FPS made scrolling jank.
-        if UIApplication.shared.applicationState == .active,
-           nowUptime - lastPreviewUpdateUptime >= 1 {
-            lastPreviewUpdateUptime = nowUptime
-            preview.image = image
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.renderInFlight = false
+            guard !self.isStopped else { return }
+            // On-screen preview refreshes at ~1 FPS while projecting.
+            if UIApplication.shared.applicationState == .active,
+               nowUptime - self.lastPreviewUpdateUptime >= 1 {
+                self.lastPreviewUpdateUptime = nowUptime
+                self.preview.image = image
+                let speedDescription = reading.valid ? "时速 \(reading.speed) 公里" : "暂无速度读数"
+                let navigationDescription = style.isSelectable && guidance != .idle
+                    ? "，\(guidance.title) \(guidance.distance) \(guidance.detail)"
+                    : ""
+                self.preview.accessibilityValue = "\(style.title)，\(reading.status)，\(speedDescription)，行程用时 \(elapsed)，行程距离 \(distance) 公里\(navigationDescription)"
+            }
+            if let frame = image.cgImage {
+                self.onFrame(frame, nativeLayout, deadline)
+            }
         }
-        let speedDescription = reading.valid ? "时速 \(reading.speed) 公里" : "暂无速度读数"
-        let navigationDescription = style.isSelectable && guidance != .idle
-            ? "，\(guidance.title) \(guidance.distance) \(guidance.detail)"
-            : ""
-        preview.accessibilityValue = "\(style.title)，\(reading.status)，\(speedDescription)，行程用时 \(elapsed)，行程距离 \(distance) 公里\(navigationDescription)"
-        if let frame = image.cgImage {
-            lastRenderKey = renderKey
-            onFrame(frame, style == .navFirst, RideFramePolicy.deadline(for: lastFix?.timestamp, now: now))
         }
     }
 
