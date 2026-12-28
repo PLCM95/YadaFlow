@@ -2,10 +2,15 @@ import Foundation
 import Network
 import UIKit
 
-/// Receives Coda now-playing state over loopback UDP (protocol v1,
-/// see yadaflow-coda-protocol.md). Coda pushes full-state JSON packets to
-/// 127.0.0.1:48271; loopback needs no local-network permission, no App
-/// Group and no shared signing identity.
+/// Receives Coda now-playing state (scheme C, 2026-12-29):
+/// event-driven loopback UDP packets to 127.0.0.1:48271 (no Coda
+/// heartbeat anymore — it killed Coda on foreground return), plus an
+/// App Group snapshot (group.wow.caicai.coda; both apps signed with
+/// the same Apple ID) holding the same JSON + cover.jpg, read on
+/// Darwin notification and whenever the file changes, so the card
+/// keeps the last state while Coda is suspended. If the group
+/// container is unavailable, UDP events alone still work. Progress
+/// is interpolated locally from elapsed/ts/rate.
 ///
 /// Source lock (sun 定版): the card shows whichever source was last
 /// actively used and never auto-switches. A playing Coda packet locks the
@@ -56,6 +61,7 @@ final class CodaMusicReceiver {
         let playing: Bool?
         let lyric: String?
         let cover: String?
+        let coverId: String?
     }
 
     private struct State {
@@ -68,6 +74,7 @@ final class CodaMusicReceiver {
         var ts: TimeInterval
         var playing: Bool
         var lyric: String?
+        var coverId: String?
         var receivedAt: TimeInterval
     }
 
@@ -77,7 +84,7 @@ final class CodaMusicReceiver {
 
     /// Which source the music card is locked to. `.none` until first
     /// contact with either source; only an actively playing source can
-    /// steal the lock, paused heartbeats never do.
+    /// steal the lock, paused packets never do.
     private enum ActiveSource { case none, coda, apple }
 
     private let queue = DispatchQueue(label: "coda.music.receiver")
@@ -90,6 +97,11 @@ final class CodaMusicReceiver {
     /// Recent covers by trackID: a state packet without cover (or a
     /// return to a previous track) must not blank the artwork.
     private var coverByTrack: [String: UIImage] = [:]
+    private var darwinObserverRegistered = false
+    private var lastSnapshotModDate: Date?
+
+    static let appGroupID = "group.wow.caicai.coda"
+    static let darwinNotificationName = "wow.caicai.coda.yadaflow.state" 
 
     private init() {}
 
@@ -98,7 +110,10 @@ final class CodaMusicReceiver {
     /// the Apple Music source and retries on the next call after failure.
     func startIfNeeded() {
         queue.async { [weak self] in
-            guard let self, self.listener == nil else { return }
+            guard let self else { return }
+            self.registerDarwinObserverLocked()
+            self.refreshSnapshotLocked()
+            guard self.listener == nil else { return }
             let parameters = NWParameters.udp
             parameters.requiredLocalEndpoint = NWEndpoint.hostPort(
                 host: NWEndpoint.Host("127.0.0.1"), port: 48271)
@@ -140,8 +155,14 @@ final class CodaMusicReceiver {
     }
 
     private func handle(_ data: Data) {
-        guard let packet = try? JSONDecoder().decode(Packet.self, from: data),
-              packet.magic == "coda-yadaflow", packet.v == 1 else { return }
+        guard let packet = try? JSONDecoder().decode(Packet.self, from: data) else { return }
+        apply(packet, snapshotCover: nil)
+    }
+
+    /// Shared apply path for UDP packets and App Group snapshots.
+    /// seq/session guard makes the two channels idempotent.
+    private func apply(_ packet: Packet, snapshotCover: UIImage?) {
+        guard packet.magic == "coda-yadaflow", packet.v == 1 else { return }
         if packet.session != session {
             // New Coda launch: accept immediately, its seq restarts at 1.
             session = packet.session
@@ -182,6 +203,10 @@ final class CodaMusicReceiver {
                 onLog?("Coda 音乐卡：封面解码失败《\(title)》（base64 \(cover.count) 字符）")
             }
         }
+        if coverCache?.trackID != trackID, let snapshotCover {
+            coverCache = (trackID, snapshotCover)
+            coverByTrack[trackID] = snapshotCover
+        }
         state = State(
             trackID: trackID,
             title: title,
@@ -192,14 +217,51 @@ final class CodaMusicReceiver {
             ts: packet.ts ?? ProcessInfo.processInfo.systemUptime,
             playing: packet.playing ?? false,
             lyric: packet.lyric,
+            coverId: packet.coverId,
             receivedAt: ProcessInfo.processInfo.systemUptime
         )
         // Only active playback steals the lock. A paused packet locks
-        // only on first contact, so Coda's paused heartbeat can never
+        // only on first contact, so Coda's paused packet can never
         // pull the card back after the user switched to Apple Music.
         if state?.playing == true || activeSource == .none {
             activeSource = .coda
         }
+    }
+
+    private static let darwinCallback: CFNotificationCallback = { _, observer, _, _, _ in
+        guard let observer else { return }
+        let receiver = Unmanaged<CodaMusicReceiver>.fromOpaque(observer).takeUnretainedValue()
+        receiver.queue.async { receiver.refreshSnapshotLocked() }
+    }
+
+    private func registerDarwinObserverLocked() {
+        guard !darwinObserverRegistered else { return }
+        darwinObserverRegistered = true
+        CFNotificationCenterAddObserver(
+            CFNotificationCenterGetDarwinNotifyCenter(),
+            Unmanaged.passUnretained(self).toOpaque(),
+            Self.darwinCallback,
+            Self.darwinNotificationName as CFString,
+            nil, .deliverImmediately)
+    }
+
+    /// Read App Group snapshot if it changed since last read.
+    /// Called only on `queue`.
+    private func refreshSnapshotLocked() {
+        guard let container = FileManager.default
+            .containerURL(forSecurityApplicationGroupIdentifier: Self.appGroupID) else { return }
+        let stateURL = container.appendingPathComponent("yadaflow-state.json")
+        let modDate = (try? FileManager.default.attributesOfItem(atPath: stateURL.path))?[.modificationDate] as? Date
+        guard modDate != lastSnapshotModDate else { return }
+        lastSnapshotModDate = modDate
+        guard let data = try? Data(contentsOf: stateURL),
+              let packet = try? JSONDecoder().decode(Packet.self, from: data) else { return }
+        var snapshotCover: UIImage?
+        if packet.type == "state", packet.cover == nil,
+           let coverData = try? Data(contentsOf: container.appendingPathComponent("yadaflow-cover.jpg")) {
+            snapshotCover = UIImage(data: coverData)
+        }
+        apply(packet, snapshotCover: snapshotCover)
     }
 
     private static func sanitized(_ value: Double?) -> TimeInterval {
@@ -225,7 +287,11 @@ final class CodaMusicReceiver {
     var codaFreshPlaying: Bool {
         queue.sync {
             guard let state, state.playing else { return false }
-            return ProcessInfo.processInfo.systemUptime - state.receivedAt <= 8
+            // No heartbeat anymore: playing is extrapolated from the
+            // anchor until the track would have ended.
+            let now = ProcessInfo.processInfo.systemUptime
+            let elapsed = state.elapsed + max(0, now - state.ts) * state.rate
+            return state.duration <= 0 || elapsed < state.duration
         }
     }
 
@@ -237,28 +303,27 @@ final class CodaMusicReceiver {
     }
 
     /// Locked-source decision for one render frame. No expiry: a paused
-    /// Coda state stays on the card indefinitely. A playing state whose
-    /// heartbeat stopped (Coda killed/suspended mid-play) freezes its
-    /// progress and shows as paused instead of switching sources.
+    /// Coda state stays on the card indefinitely. A playing state with
+    /// no further events (Coda killed/suspended mid-play) extrapolates
+    /// to track end, then freezes as paused instead of switching.
     func cardDecision(isWide: Bool) -> CardDecision {
         startIfNeeded()
         return queue.sync {
-            // No TTL unlock (sun 定版): Coda paused/suspended stops
-            // heartbeating; lock holds indefinitely, never auto-switch.
+            refreshSnapshotLocked()
+            // No TTL unlock (sun 定版): Coda paused/suspended sends
+            // nothing; lock holds indefinitely, never auto-switch.
             guard activeSource == .coda else { return .appleAllowed }
             guard let state else { return .empty }
             let now = ProcessInfo.processInfo.systemUptime
-            let stale = now - state.receivedAt > 8
-            let playing = state.playing && !stale
+            // Event-driven (no heartbeat): extrapolate playing
+            // progress locally; at track end it freezes as paused
+            // instead of switching sources (source lock 定版).
             var elapsed = state.elapsed
-            if playing {
+            if state.playing {
                 elapsed += max(0, now - state.ts) * state.rate
-            } else if state.playing {
-                // Freeze at the last heartbeat instead of extrapolating
-                // to the end of the track.
-                elapsed += max(0, state.receivedAt - state.ts) * state.rate
             }
             if state.duration > 0 { elapsed = min(elapsed, state.duration) }
+            let playing = state.playing && (state.duration <= 0 || elapsed < state.duration)
             let artwork = coverCache?.trackID == state.trackID ? coverCache?.image : nil
             return .coda(DashboardViewController.MediaSnapshot(
                 title: state.title, artist: state.artist, artwork: artwork,
