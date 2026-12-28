@@ -149,7 +149,6 @@ struct TrackV4Config: Codable, Equatable {
     var performanceMode: Bool = true
     var overspeedThreshold: Int = 45
     var rightCardMode: TrackRightCardMode = .autoNavFirst
-    var showMusicLyrics: Bool = true
     var leftSlots: [TrackMetricSlot] = [.socPercent, .trueRangeKm, .motorPowerW]
     var bottomSlots: [TrackMetricSlot] = [.maxSpeed, .batteryTempC, .voltageV, .currentA]
     var bootMode: TrackBootMode = .lights
@@ -157,7 +156,7 @@ struct TrackV4Config: Codable, Equatable {
     init() {}
 
     private enum CodingKeys: String, CodingKey {
-        case performanceMode, overspeedThreshold, rightCardMode, showMusicLyrics
+        case performanceMode, overspeedThreshold, rightCardMode
         case leftSlots, bottomSlots, bootMode
     }
 
@@ -166,7 +165,6 @@ struct TrackV4Config: Codable, Equatable {
         performanceMode = try c.decodeIfPresent(Bool.self, forKey: .performanceMode) ?? true
         overspeedThreshold = try c.decodeIfPresent(Int.self, forKey: .overspeedThreshold) ?? 45
         rightCardMode = try c.decodeIfPresent(TrackRightCardMode.self, forKey: .rightCardMode) ?? .autoNavFirst
-        showMusicLyrics = try c.decodeIfPresent(Bool.self, forKey: .showMusicLyrics) ?? true
         leftSlots = try c.decodeIfPresent([TrackMetricSlot].self, forKey: .leftSlots) ?? [.socPercent, .trueRangeKm, .motorPowerW]
         // Migrate only the two retired slots, preserving the rest of the rider's layout.
         if let keys = try c.decodeIfPresent([String].self, forKey: .bottomSlots) {
@@ -384,7 +382,6 @@ final class TrackDashboardRenderer {
         let guidance: AmapRideCue?
         let route: AmapRideMapSnapshot?
         let media: DashboardViewController.MediaSnapshot?
-        let mediaLyric: String?
         let stopped: Bool
         let sparklineSamples: [CGFloat]
     }
@@ -1573,7 +1570,7 @@ final class TrackDashboardRenderer {
                 text("未开始导航", x: card.minX + 16, baseline: card.minY + 40, font: zh(18, weight: .semibold), color: palette.secondary)
             }
         case .musicOnly:
-            drawMusic(g, card: card, media: frame.media, lyric: frame.config.showMusicLyrics ? frame.mediaLyric : nil, glow: glow)
+            drawMusic(g, card: card, media: frame.media, glow: glow)
         case .pitTelemetry, .autoNavFirst:
             drawPitTelemetry(g, card: card, frame: frame, glow: glow)
         }
@@ -1644,7 +1641,7 @@ final class TrackDashboardRenderer {
         }
     }
 
-    private func drawMusic(_ g: CGContext, card: CGRect, media: DashboardViewController.MediaSnapshot?, lyric: String?, glow: Bool) {
+    private func drawMusic(_ g: CGContext, card: CGRect, media: DashboardViewController.MediaSnapshot?, glow: Bool) {
         let px = card.minX + 16
         let innerW = card.width - 32
         guard let media else {
@@ -1676,11 +1673,10 @@ final class TrackDashboardRenderer {
         g.fillEllipse(in: CGRect(x: card.maxX - 48, y: card.minY + 20, width: 32, height: 32))
         symbol(media.isPlaying ? "pause.fill" : "play.fill", in: CGRect(x: card.maxX - 42, y: card.minY + 26, width: 20, height: 20), size: 16)
         text(media.sourceName, x: card.maxX - 16, baseline: card.minY + 110, font: upright(12), color: palette.dim, alignment: .right)
-        // 同 Coda 锁屏歌词：主文本显示歌词行，没歌词/间奏回歌名；
-        // lyric 已由 showMusicLyrics 开关门控，关时为 nil 即歌名+歌手。
-        let primaryText = (lyric?.isEmpty == false) ? lyric! : media.title // 主行歌词滚动，副行歌名-歌手滚动（sun 定版）
-        fitted(primaryText, rect: CGRect(x: px, y: card.minY + 126, width: innerW, height: 28), font: .systemFont(ofSize: 22, weight: .bold))
-        fitted(media.displaySecondary, rect: CGRect(x: px, y: card.minY + 158, width: innerW, height: 20), font: .systemFont(ofSize: 15, weight: .semibold), color: palette.secondary)
+        // 音乐卡（sun 定版）：主行歌名、副行歌手，不显示歌词，
+        // 两行均静止截断、不滚动。
+        fitted(media.displayPrimary, rect: CGRect(x: px, y: card.minY + 126, width: innerW, height: 28), font: .systemFont(ofSize: 22, weight: .bold), marquee: false)
+        fitted(media.displaySecondary, rect: CGRect(x: px, y: card.minY + 158, width: innerW, height: 20), font: .systemFont(ofSize: 15, weight: .semibold), color: palette.secondary, marquee: false)
         progressBar(g, x: px, y: card.minY + 188, width: innerW, fraction: fraction)
         text(clock(Int(media.elapsed)), x: px, baseline: card.minY + 212, font: upright(14), color: palette.secondary)
         let remaining = media.duration > 0 ? "-" + clock(Int(max(0, media.duration - media.elapsed))) : "--:--"
@@ -1902,11 +1898,12 @@ final class TrackDashboardRenderer {
 
     /// Overflow marquee, wall-clock driven (progress refresh cannot
     /// restart it): hold 1.5s, scroll 30pt/s, hold, repeat.
+    /// marquee=false（音乐卡歌名/歌手）：静止尾部截断，不滚动。
     private func fitted(_ string: String, rect: CGRect, font: UIFont, color: UIColor? = nil,
-                        alignment: NSTextAlignment = .left) {
+                        alignment: NSTextAlignment = .left, marquee: Bool = true) {
         let attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: color ?? palette.ink]
         let textWidth = (string as NSString).size(withAttributes: attrs).width
-        guard textWidth > rect.width else {
+        guard marquee, textWidth > rect.width else {
             let style = NSMutableParagraphStyle()
             style.alignment = alignment
             style.lineBreakMode = .byTruncatingTail

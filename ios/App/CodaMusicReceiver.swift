@@ -263,7 +263,7 @@ final class CodaMusicReceiver {
             return .coda(DashboardViewController.MediaSnapshot(
                 title: state.title, artist: state.artist, artwork: artwork,
                 elapsed: elapsed, duration: state.duration,
-                isPlaying: playing, sourceName: "Coda", lyric: state.lyric))
+                isPlaying: playing, sourceName: "Coda"))
         }
     }
 }

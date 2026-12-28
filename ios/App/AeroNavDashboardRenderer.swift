@@ -476,8 +476,9 @@ final class AeroNavDashboardRenderer {
         }
         text(kind.title, x + (music ? 22 : 0), r.minY + 15, w - (music ? 22 : 0), 12, sub, .body, .left)
         let size: CGFloat = music ? 18 : 24
-        text(item.value, x, r.midY - 1, w, size, ink, music ? .display : .number, .left, marquee: music)
-        text(item.detail, x, r.maxY - 18, w, 12, sub, .body, .left, marquee: music)
+        // 音乐卡歌名/歌手静止截断不滚动；其余组件本就不滚动。
+        text(item.value, x, r.midY - 1, w, size, ink, music ? .display : .number, .left)
+        text(item.detail, x, r.maxY - 18, w, 12, sub, .body, .left)
         guard let ratio = item.ratio else { return }
         let track = CGRect(x: x, y: r.maxY - 8, width: w, height: 3)
         if kind == .accel {

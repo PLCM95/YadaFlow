@@ -615,7 +615,6 @@ final class DashboardViewController: UIViewController, CLLocationManagerDelegate
     private let trackBootPreviewButton = UIButton(type: .system)
     private let trackPresetControl = UISegmentedControl(items: TrackV4Preset.allCases.map(\.title))
     private let trackRightModeButton = UIButton(type: .system)
-    private let trackLyricsToggle = UISwitch()
     private let trackLimitButton = UIButton(type: .system)
     private let trackResetRecordsButton = UIButton(type: .system)
     private let trackLeftSlotButtons: [UIButton] = (0..<3).map { _ in UIButton(type: .system) }
@@ -948,28 +947,16 @@ final class DashboardViewController: UIViewController, CLLocationManagerDelegate
         let duration: TimeInterval
         let isPlaying: Bool
         var sourceName: String = "Apple Music"
-        var lyric: String? = nil
-        /// 音乐卡主文本（同 Coda 锁屏歌词）：有歌词行显示歌词，
-        /// 没歌词/间奏回歌名。各样式（M Power 大/小卡、领航、F1）
-        /// 共用，避免逐卡漏接。F1 的歌词开关在渲染处门控。
-        /// 主行歌词（sun 定版）：有歌词行显示歌词并滚动，
-        /// 没歌词/间奏回歌名。
-        var displayPrimary: String {
-            if let lyric, !lyric.isEmpty { return lyric }
-            return title
-        }
-        /// 副行歌名+歌手，过长滚动；无歌手只显示歌名。
-        var displaySecondary: String {
-            artist.isEmpty ? title : "\(title) - \(artist)"
-        }
+        /// 音乐卡（sun 定版）：主行歌名、副行歌手，不显示歌词，
+        /// 两行均静止截断、不滚动。各样式共用，避免逐卡漏接。
+        var displayPrimary: String { title }
+        var displaySecondary: String { artist }
         var cacheKey: String {
             let safeElapsed = elapsed.isFinite ? Int(max(0, min(elapsed, 86_400))) : 0
             let safeDuration = duration.isFinite ? Int(max(0, min(duration, 86_400))) : 0
-            return "\(title)|\(artist)|\(safeElapsed)|\(safeDuration)|\(isPlaying ? 1 : 0)|\(sourceName)|\(artwork == nil ? 0 : 1)|\(lyric ?? "")"
+            return "\(title)|\(artist)|\(safeElapsed)|\(safeDuration)|\(isPlaying ? 1 : 0)|\(sourceName)|\(artwork == nil ? 0 : 1)"
         }
     }
-
-    private var cachedLyric: (id: MPMediaEntityPersistentID, line: String?)?
 
     private func usesMusicWidget() -> Bool {
         let cfg = sideWidgetsConfig
@@ -1052,12 +1039,6 @@ final class DashboardViewController: UIViewController, CLLocationManagerDelegate
         guard let item = player.nowPlayingItem else { return nil }
         let title = item.title ?? "正在播放"
         let artist = item.artist ?? item.albumTitle ?? "Apple Music"
-        if instrumentProfile.isWide, item.mediaType.contains(.music), item.persistentID != 0,
-           cachedLyric?.id != item.persistentID {
-            let line = item.lyrics?.split(whereSeparator: \.isNewline).lazy
-                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.first { !$0.isEmpty }
-            cachedLyric = (item.persistentID, line)
-        }
         let rawDuration = item.playbackDuration
         let duration: TimeInterval = (rawDuration.isFinite && rawDuration > 0) ? min(rawDuration, 86_400) : 0
         let rawElapsed = player.currentPlaybackTime
@@ -1066,8 +1047,7 @@ final class DashboardViewController: UIViewController, CLLocationManagerDelegate
         let artwork = item.artwork?.image(at: CGSize(width: 128, height: 128))
         return MediaSnapshot(title: title, artist: artist, artwork: artwork,
                              elapsed: elapsed, duration: duration,
-                             isPlaying: player.playbackState == .playing,
-                             lyric: instrumentProfile.isWide ? cachedLyric?.line : nil)
+                             isPlaying: player.playbackState == .playing)
     }
 
     private func updateTelemetryAndAccel(now: TimeInterval, speedKmh: Double, speedValid: Bool, bms: ANTBMSReading?) {
@@ -1871,7 +1851,6 @@ final class DashboardViewController: UIViewController, CLLocationManagerDelegate
                     guidance: self.navigation.destination == nil ? nil : guidance,
                     route: navigationMap,
                     media: mediaSnap,
-                    mediaLyric: mediaSnap?.lyric,
                     stopped: trackStopped,
                     sparklineSamples: self.trackSparklineSamples
                 )
@@ -2810,9 +2789,9 @@ final class DashboardViewController: UIViewController, CLLocationManagerDelegate
         let title = media?.displayPrimary ?? "暂无播放"
         let artist = media?.displaySecondary ?? ""
         drawTruncated(title, in: CGRect(x: rect.minX + 16, y: rect.minY + 158, width: rect.width - 32, height: 20),
-                      font: roundedFont(size: 15, weight: .bold), color: palette.paper, alignment: .center)
+                      font: roundedFont(size: 15, weight: .bold), color: palette.paper, alignment: .center, marquee: false)
         drawTruncated(artist, in: CGRect(x: rect.minX + 16, y: rect.minY + 180, width: rect.width - 32, height: 16),
-                      font: roundedFont(size: 12, weight: .medium), color: palette.secondary, alignment: .center)
+                      font: roundedFont(size: 12, weight: .medium), color: palette.secondary, alignment: .center, marquee: false)
 
         let trackRect = CGRect(x: rect.minX + 18, y: rect.minY + 210, width: rect.width - 36, height: 4)
         palette.paper.withAlphaComponent(0.15).setFill()
@@ -2863,10 +2842,11 @@ final class DashboardViewController: UIViewController, CLLocationManagerDelegate
     /// Fits: draw as before. Overflow: marquee scroll driven by wall
     /// clock (not frame count), so progress refreshes never restart it.
     /// Cycle: hold 1.5s, scroll at 30pt/s, hold, repeat.
-    private static func drawTruncated(_ text: String, in rect: CGRect, font: UIFont, color: UIColor, alignment: NSTextAlignment = .left) {
+    /// marquee=false（音乐卡歌名/歌手）：静止尾部截断，不滚动。
+    private static func drawTruncated(_ text: String, in rect: CGRect, font: UIFont, color: UIColor, alignment: NSTextAlignment = .left, marquee: Bool = true) {
         let attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: color]
         let textWidth = (text as NSString).size(withAttributes: attrs).width
-        guard textWidth > rect.width else {
+        guard marquee, textWidth > rect.width else {
             let style = NSMutableParagraphStyle()
             style.alignment = alignment
             style.lineBreakMode = .byTruncatingTail
@@ -2917,9 +2897,9 @@ final class DashboardViewController: UIViewController, CLLocationManagerDelegate
             let artist = media?.displaySecondary ?? ""
             let timeStr = media != nil ? "\(Self.formatMediaTime(media!.elapsed)) / \(Self.formatMediaTime(media!.duration))" : "00:00 / 00:00"
             Self.drawTruncated(title, in: CGRect(x: tx, y: rect.minY + 18, width: tw, height: 22),
-                               font: Self.roundedFont(size: 16, weight: .bold), color: palette.paper)
+                               font: Self.roundedFont(size: 16, weight: .bold), color: palette.paper, marquee: false)
             Self.drawTruncated(artist, in: CGRect(x: tx, y: rect.minY + 42, width: tw, height: 17),
-                               font: Self.roundedFont(size: 12.5, weight: .semibold), color: palette.secondary)
+                               font: Self.roundedFont(size: 12.5, weight: .semibold), color: palette.secondary, marquee: false)
             Self.draw(timeStr, in: CGRect(x: tx, y: rect.minY + (notched ? 79 : 67), width: lowerWidth, height: 15),
                       font: Self.roundedFont(size: 11.5, weight: .semibold, monospacedDigits: true), color: palette.secondary)
             let bar = CGRect(x: tx, y: rect.minY + 96, width: lowerWidth, height: 5)
@@ -4176,9 +4156,6 @@ final class DashboardViewController: UIViewController, CLLocationManagerDelegate
 
         trackPresetControl.addTarget(self, action: #selector(trackPresetChanged), for: .valueChanged)
 
-        trackLyricsToggle.isOn = trackConfig.showMusicLyrics
-        trackLyricsToggle.addTarget(self, action: #selector(trackLyricsChanged), for: .valueChanged)
-
         var bootPreviewCfg = UIButton.Configuration.tinted()
         bootPreviewCfg.title = "预览开机动画"
         bootPreviewCfg.image = UIImage(systemName: "play.fill")
@@ -4226,8 +4203,6 @@ final class DashboardViewController: UIViewController, CLLocationManagerDelegate
             makePopupRow(icon: "2.square.fill", tint: .systemCyan, title: "左侧 L2", button: trackLeftSlotButtons[1]),
             makeHairline(),
             makePopupRow(icon: "3.square.fill", tint: .systemGray, title: "左侧 L3", button: trackLeftSlotButtons[2]),
-            makeHairline(),
-            makeSwitchRow(icon: "music.note.list", tint: .systemPink, title: "右侧音乐显示歌词", toggle: trackLyricsToggle),
             makeHairline(),
             makePopupRow(icon: "rectangle.bottomthird.inset.filled", tint: .systemBlue, title: "底部 B1", button: trackBottomSlotButtons[0]),
             makeHairline(),
@@ -4514,13 +4489,6 @@ final class DashboardViewController: UIViewController, CLLocationManagerDelegate
         renderFrame()
     }
 
-    @objc private func trackLyricsChanged() {
-        trackConfig.showMusicLyrics = trackLyricsToggle.isOn
-        trackConfig.save()
-        lastRenderKey = nil
-        renderFrame()
-    }
-
     @objc private func trackResetRecordsTapped() {
         peakG = 0
         accel50.reset()
@@ -4532,7 +4500,6 @@ final class DashboardViewController: UIViewController, CLLocationManagerDelegate
 
     private func refreshTrackSettings() {
         trackEffectsToggle.isOn = trackConfig.performanceMode
-        trackLyricsToggle.isOn = trackConfig.showMusicLyrics
         trackPresetControl.selectedSegmentIndex = trackConfig.matchingPreset?.rawValue ?? UISegmentedControl.noSegment
 
         trackBootModeButton.configuration?.title = trackConfig.bootMode.title

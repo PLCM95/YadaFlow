@@ -85,7 +85,7 @@ final class DashboardInlineBootPlayer {
                     sprint050: nil, sprint030: nil, liveG: 0, peakG: 0, whPerKm: nil, battery: nil,
                     altitudeText: nil, headingText: nil, clockText: "--:--", phoneBattery: -1, range: nil,
                     powerKW: nil, currentA: nil, weakGPS: false, guidance: nil, route: nil, media: nil,
-                    mediaLyric: nil, stopped: false, sparklineSamples: [])
+                    stopped: false, sparklineSamples: [])
                 // Same manual-boot semantics as the instrument: .off previews lights without saving.
                 duration = trackConfig.bootMode == .direct ? 3.5 : 5.5
                 draw = { g in track.draw(in: g, frame: frame, isLight: isLight) }
