@@ -652,10 +652,15 @@ final class VideoOutputServer {
             // stationary): count real arrival intervals like CarPlayHLS,
             // else the MSE timeline compresses and the buffer drains.
             let elapsedUs = client.previousArrivalUs.flatMap { frame.arrivalUs >= $0 ? frame.arrivalUs - $0 : nil }
-            let duration = elapsedUs.map {
-                UInt32(max(1, min(Double(format.timescale) * 3,
-                    (Double($0) * Double(format.timescale) / 1_000_000).rounded())))
-            } ?? format.sampleDuration
+            let duration: UInt32
+            if let elapsed = elapsedUs {
+                let scaled: Double = (Double(elapsed) * Double(format.timescale) / 1_000_000).rounded()
+                let upperBound: Double = Double(format.timescale) * 3
+                let clamped: Double = max(1, min(upperBound, scaled))
+                duration = UInt32(clamped)
+            } else {
+                duration = format.sampleDuration
+            }
             client.previousArrivalUs = frame.arrivalUs
             let fragment = FragmentedMP4.fragment(sequence: client.fragmentSequence, decodeTime: client.decodeTime,
                                                    duration: duration, accessUnit: sample, keyframe: keyframe)
