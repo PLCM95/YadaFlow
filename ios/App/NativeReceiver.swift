@@ -465,10 +465,12 @@ final class NativeReceiver {
         }
     }
 
-    func displayYadeaDashboard(_ image: CGImage?, nativeLayout: Bool = false, validUntil: Date? = nil) {
+    func displayYadeaDashboard(_ image: CGImage?, nativeLayout: Bool = false, validUntil: Date? = nil,
+                               parkedThrottled: Bool = false, urgent: Bool = false) {
         queue.async { [weak self] in
             self?.yadeaDashboardActive = image != nil
-            self?.yadea.displayDashboardFrame(image, nativeLayout: nativeLayout, validUntil: validUntil)
+            self?.yadea.displayDashboardFrame(image, nativeLayout: nativeLayout, validUntil: validUntil,
+                                              parkedThrottled: parkedThrottled, urgent: urgent)
         }
     }
 

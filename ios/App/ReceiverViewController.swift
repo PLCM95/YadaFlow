@@ -2747,8 +2747,9 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate,
             },
             bmsReading: { [weak self] in self?.antBMS.freshReading },
             onLog: { [weak self] in self?.log($0) },
-            onFrame: { [weak self] image, nativeLayout, deadline in
-                self?.receiver.displayYadeaDashboard(image, nativeLayout: nativeLayout, validUntil: deadline)
+            onFrame: { [weak self] image, nativeLayout, deadline, parkedThrottled, urgent in
+                self?.receiver.displayYadeaDashboard(image, nativeLayout: nativeLayout, validUntil: deadline,
+                                                     parkedThrottled: parkedThrottled, urgent: urgent)
             },
             onStop: { [weak self] in
                 self?.closeRideDashboard(manual: true)
@@ -2813,11 +2814,13 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate,
             bmsReading: { [weak self] in self?.antBMS.freshReading },
             onLog: { [weak self] in self?.log($0) },
             closeButtonTitle: CWL("退出骑行表盘"),
-            onFrame: { [weak self] image, nativeLayout, deadline in
+            parkedFrameThrottleEnabled: !usesBrowser,
+            onFrame: { [weak self] image, nativeLayout, deadline, parkedThrottled, urgent in
                 if usesBrowser {
                     self?.receiver.displayBrowserDashboard(image)
                 } else {
-                    self?.receiver.displayYadeaDashboard(image, nativeLayout: nativeLayout, validUntil: deadline)
+                    self?.receiver.displayYadeaDashboard(image, nativeLayout: nativeLayout, validUntil: deadline,
+                                                         parkedThrottled: parkedThrottled, urgent: urgent)
                 }
             },
             onStop: { [weak self] in

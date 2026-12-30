@@ -59,16 +59,20 @@ final class YadeaOutput {
         session?.updateFraming(framing)
     }
 
-    private var pendingDashboardFrame: (image: CGImage?, nativeLayout: Bool, validUntil: Date?)?
+    private var pendingDashboardFrame: (image: CGImage?, nativeLayout: Bool, validUntil: Date?, parkedThrottled: Bool, urgent: Bool)?
     private var dashboardFrameDrainScheduled = false
     private let dashboardFrameLock = NSLock()
 
-    func displayDashboardFrame(_ image: CGImage?, nativeLayout: Bool, validUntil: Date?) {
+    func displayDashboardFrame(_ image: CGImage?, nativeLayout: Bool, validUntil: Date?,
+                               parkedThrottled: Bool = false, urgent: Bool = false) {
         // Coalesce: if the output queue is stalled (weak instrument
         // Wi-Fi), keep only the newest frame instead of piling one
-        // block per rendered frame behind encode/send work.
+        // block per rendered frame behind encode/send work. Urgency
+        // survives coalescing: a track change must not lose its
+        // immediate-send slot to a newer ordinary frame.
         let shouldSchedule = dashboardFrameLock.withLock { () -> Bool in
-            pendingDashboardFrame = (image, nativeLayout, validUntil)
+            let mergedUrgent = urgent || (pendingDashboardFrame?.urgent ?? false)
+            pendingDashboardFrame = (image, nativeLayout, validUntil, parkedThrottled, mergedUrgent)
             if dashboardFrameDrainScheduled { return false }
             dashboardFrameDrainScheduled = true
             return true
@@ -76,14 +80,15 @@ final class YadeaOutput {
         guard shouldSchedule else { return }
         queue.async { [weak self] in
             guard let self else { return }
-            let pending = self.dashboardFrameLock.withLock { () -> (image: CGImage?, nativeLayout: Bool, validUntil: Date?)? in
+            let pending = self.dashboardFrameLock.withLock { () -> (image: CGImage?, nativeLayout: Bool, validUntil: Date?, parkedThrottled: Bool, urgent: Bool)? in
                 self.dashboardFrameDrainScheduled = false
                 defer { self.pendingDashboardFrame = nil }
                 return self.pendingDashboardFrame
             }
             guard let pending, let session = self.session else { return }
             session.setDashboardFrame(pending.image.map { CIImage(cgImage: $0) },
-                                      nativeLayout: pending.nativeLayout, validUntil: pending.validUntil)
+                                      nativeLayout: pending.nativeLayout, validUntil: pending.validUntil,
+                                      parkedThrottled: pending.parkedThrottled, urgent: pending.urgent)
         }
     }
 
@@ -166,6 +171,10 @@ final class YadeaOutput {
         private var lastLoggedDeadline: Date?
         private var lastFrameLogAt: TimeInterval = 0
         private var nativeDashboardLayout = false
+        /// 停车降帧（生产侧判定）：表盘帧发送上限 1 FPS 且不重发缓存帧。
+        /// 只作用于表盘源；CarPlay 源与校准画面不受影响。
+        private var dashboardParkedThrottled = false
+        private var dashboardUrgentPending = false
         private var showsCalibration = false
         private var calibrationFrame = 0
         private var displayArea: YadeaDisplayArea
@@ -181,12 +190,18 @@ final class YadeaOutput {
             fresh = true
         }
 
-        func setDashboardFrame(_ image: CIImage?, nativeLayout: Bool, validUntil: Date?) {
+        func setDashboardFrame(_ image: CIImage?, nativeLayout: Bool, validUntil: Date?,
+                               parkedThrottled: Bool = false, urgent: Bool = false) {
             guard lock.withLock({ !cancelled && acceptingFrames }) else { return }
             dashboardDeadline = image == nil ? nil : validUntil
             nativeDashboardLayout = nativeLayout
             dashboardFrame = image
             fresh = true
+            let wasThrottled = dashboardParkedThrottled
+            dashboardParkedThrottled = image == nil ? false : parkedThrottled
+            if urgent, parkedThrottled, image != nil { dashboardUrgentPending = true }
+            // 退出降帧立即恢复：下一 tick 就能发，不等 1 秒节流窗口走完。
+            if wasThrottled, !dashboardParkedThrottled { nextFrameAt = 0 }
         }
 
         func updateFrame(_ image: CIImage) {
@@ -591,6 +606,7 @@ final class YadeaOutput {
             phase = .running
             nextFrameAt = now
             if startingOutput {
+                dashboardUrgentPending = false
                 statsStartedAt = now
                 sentFrames = 0
                 sentNewFrames = 0
@@ -644,12 +660,22 @@ final class YadeaOutput {
             if !showsCalibration, dashboardFrame != nil {
                 guard RideFramePolicy.maySend(until: dashboardDeadline, now: Date()) else { return }
             }
-            // 按仪表协商的帧率发送。
-            guard now >= nextFrameAt else { return }
-            nextFrameAt += outputInterval
-            if nextFrameAt < now { nextFrameAt = now + outputInterval }
+            // 按仪表协商的帧率发送；停车降帧时表盘源上限 1 FPS，
+            // 状态变化帧（切歌等）可绕过节流立即发一帧。
+            let parkThrottled = dashboardParkedThrottled && dashboardFrame != nil && !showsCalibration
+            let interval = parkThrottled ? max(outputInterval, 1.0) : outputInterval
+            if parkThrottled, dashboardUrgentPending {
+                dashboardUrgentPending = false
+                nextFrameAt = now + interval
+            } else {
+                guard now >= nextFrameAt else { return }
+                nextFrameAt += interval
+                if nextFrameAt < now { nextFrameAt = now + interval }
+            }
+            // 降帧期间只发新帧，不重发缓存 JPEG（否则缓存重发会把
+            // 实际解码频率顶回 2 FPS）；心跳独立照常保活。
             guard showsCalibration || dashboardFrame != nil || latest != nil,
-                  showsCalibration || fresh || now - lastFrame >= 0.5 else { return }
+                  showsCalibration || fresh || (!parkThrottled && now - lastFrame >= 0.5) else { return }
             lastFrame = now
             // 以仪表协商的可投高度裁切，避免画面被再次压缩。
             let targetHeight = navConfig.height
@@ -719,7 +745,7 @@ final class YadeaOutput {
                     if !reopenedImageChannel, rebuildUDP() {
                         reopenedImageChannel = true
                         onLog("雅迪：已重开图片通道，等待下一帧确认恢复")
-                        nextFrameAt = now + outputInterval
+                        nextFrameAt = now + (dashboardParkedThrottled && dashboardFrame != nil && !showsCalibration ? max(outputInterval, 1.0) : outputInterval)
                     } else {
                         reconnectControl(after: error)
                     }

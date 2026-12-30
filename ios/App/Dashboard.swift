@@ -570,7 +570,10 @@ final class DashboardViewController: UIViewController, CLLocationManagerDelegate
         return CGSize(width: instrumentProfile.width, height: instrumentProfile.height)
     }
 
-    private let onFrame: (CGImage, Bool, Date) -> Void
+    /// (image, nativeLayout, deadline, parkedThrottled, urgent)
+    private let onFrame: (CGImage, Bool, Date, Bool, Bool) -> Void
+    /// 浏览器输出不降帧，只有雅迪仪表路径开启停车降帧。
+    private let parkedFrameThrottleEnabled: Bool
     private let closeButtonTitle: String
     private let onStop: () -> Void
     private let onThemeChanged: (DashboardThemeMode) -> Void
@@ -621,6 +624,13 @@ final class DashboardViewController: UIViewController, CLLocationManagerDelegate
     private let trackBottomSlotButtons: [UIButton] = (0..<4).map { _ in UIButton(type: .system) }
     private var trackSection: UIView?
     private var trackParking = TrackParkingState()
+    /// 停车降帧：进入停车后再确认 10 秒（停稳总计约 15 秒）才降到
+    /// 1 FPS，退出停车立即恢复。仪表静止画面满帧解码是 2026-12-30
+    /// 停车整机重启的头号嫌疑，先单变量降发送/渲染频率对照。
+    private var parkedSinceUptime: TimeInterval?
+    private var parkedThrottled = false
+    private var lastFrameEmitUptime: TimeInterval = 0
+    private var lastMediaIdentity: String?
     private var trackRecentLocations: [CLLocation] = []
     private var trackSolarLocation: CLLocationCoordinate2D?
     private var didTriggerInitialTrackBoot = false
@@ -736,7 +746,8 @@ final class DashboardViewController: UIViewController, CLLocationManagerDelegate
          bmsReading: @escaping () -> ANTBMSReading? = { nil },
          onLog: @escaping (String) -> Void = { _ in },
          closeButtonTitle: String = "返回 CarPlay 画面",
-         onFrame: @escaping (CGImage, Bool, Date) -> Void,
+         parkedFrameThrottleEnabled: Bool = true,
+         onFrame: @escaping (CGImage, Bool, Date, Bool, Bool) -> Void,
          onStop: @escaping () -> Void) {
         frameInterval = 1 / Double(max(1, frameRate))
         self.instrumentProfile = instrumentProfile
@@ -747,6 +758,7 @@ final class DashboardViewController: UIViewController, CLLocationManagerDelegate
         self.onLog = onLog
         self.onThemeChanged = onThemeChanged
         self.onStyleChanged = onStyleChanged
+        self.parkedFrameThrottleEnabled = parkedFrameThrottleEnabled
         self.onFrame = onFrame
         self.closeButtonTitle = closeButtonTitle
         self.onStop = onStop
@@ -773,6 +785,7 @@ final class DashboardViewController: UIViewController, CLLocationManagerDelegate
         if style != resolved {
             resetTrackStreams()
             trackParking = TrackParkingState()
+            parkedSinceUptime = nil
             if resolved == .navFirst {
                 navRenderer.startBoot()
                 if isVisible { navMotion.start() }
@@ -1285,6 +1298,7 @@ final class DashboardViewController: UIViewController, CLLocationManagerDelegate
         rideTrail.removeAll()
         trackRecentLocations.removeAll()
         trackParking = TrackParkingState()
+        parkedSinceUptime = nil
         trackAnimator.resetSession()
         resetTrackStreams()
         navMotion.stop()
@@ -1489,6 +1503,7 @@ final class DashboardViewController: UIViewController, CLLocationManagerDelegate
             distanceAnchor = nil
             trackRecentLocations.removeAll()
             trackParking = TrackParkingState()
+            parkedSinceUptime = nil
             trackSolarLocation = nil
             renderFrame()
         @unknown default:
@@ -1760,6 +1775,28 @@ final class DashboardViewController: UIViewController, CLLocationManagerDelegate
             )
         }
         let trackStopped = trackParking.isParked
+        // 停车降帧状态机：判定本身不动，进入停车后再确认 10 秒才降帧，
+        // 退出停车（或切到不跟踪停车的样式）立即恢复。
+        if (style == .track || style == .navFirst), trackStopped {
+            if parkedSinceUptime == nil { parkedSinceUptime = nowUptime }
+        } else {
+            parkedSinceUptime = nil
+        }
+        let shouldParkThrottle = parkedFrameThrottleEnabled
+            && (parkedSinceUptime.map { nowUptime - $0 >= 10 } ?? false)
+        var parkThrottleFlipped = false
+        if shouldParkThrottle != parkedThrottled {
+            parkedThrottled = shouldParkThrottle
+            parkThrottleFlipped = true
+            onLog("[\(style.title)] \(shouldParkThrottle ? "停车降帧：发送降到 1 FPS" : "退出停车降帧：恢复协商帧率")")
+        }
+        // 切歌/播放状态/封面到达算状态变化，降帧期间也立即发一帧；
+        // 进度秒数不算，随 1 FPS 刷新带过。
+        let mediaIdentity = mediaSnap.map {
+            "\($0.title)|\($0.artist)|\($0.sourceName)|\($0.isPlaying ? 1 : 0)|\($0.artwork == nil ? 0 : 1)"
+        }
+        let urgentFrame = parkThrottleFlipped || mediaIdentity != lastMediaIdentity
+        lastMediaIdentity = mediaIdentity
         let weakTrackGPS = (lastFix.map { !(0...30).contains($0.horizontalAccuracy) } ?? true)
         let streamAlpha: CGFloat
         if style == .track, trackConfig.performanceMode, gps.valid, !weakTrackGPS,
@@ -1781,12 +1818,20 @@ final class DashboardViewController: UIViewController, CLLocationManagerDelegate
             renderKey += "|\(trackStopped)|\(weakTrackGPS)|\(anim.state.rawValue)|\(anim.frameIndex)|\(anim.launchPhase)|\(anim.finishFrame)|\(Int(trackSpeed * 10))|\(Int(temperature.rounded()))|\(Int(current * 10))|\(maneuver)|\(trackConfig.overspeedThreshold)|\(trackConfig.rightCardMode.rawValue)|\(trackConfig.performanceMode ? 1 : 0)|\(trackRenderer.animationRenderToken())"
         }
         if style == .navFirst {
-            renderKey += "|\(Int(nowUptime * 10))"
+            // 降帧期间时间桶放宽到 1 秒，不再强制每秒重画 10 次。
+            renderKey += parkedThrottled ? "|\(Int(nowUptime))" : "|\(Int(nowUptime * 10))"
         }
+        renderKey += "|park:\(parkedThrottled ? 1 : 0)"
         if renderKey == lastRenderKey && (style != .track || (!trackConfig.performanceMode && !trackRenderer.isAnimatingOrTesting())) { return }
+        // 降帧期间生产侧也只产约 1 FPS（状态变化帧除外），
+        // 发送侧另有 1 FPS 节流兜底并抑制缓存帧重发。
+        if parkedThrottled, !urgentFrame, nowUptime - lastFrameEmitUptime < 0.95 { return }
         guard !renderInFlight else { return }
         renderInFlight = true
         lastRenderKey = renderKey
+        lastFrameEmitUptime = nowUptime
+        let emitParkedThrottled = parkedThrottled
+        let emitUrgent = urgentFrame
         let frameRenderer = makeRenderer()
         let deadline = RideFramePolicy.deadline(for: lastFix?.timestamp, now: now)
         let nativeLayout = style == .navFirst
@@ -2120,7 +2165,7 @@ final class DashboardViewController: UIViewController, CLLocationManagerDelegate
                 self.preview.accessibilityValue = "\(style.title)，\(reading.status)，\(speedDescription)，行程用时 \(elapsed)，行程距离 \(distance) 公里\(navigationDescription)"
             }
             if let frame = image.cgImage {
-                self.onFrame(frame, nativeLayout, deadline)
+                self.onFrame(frame, nativeLayout, deadline, emitParkedThrottled, emitUrgent)
             }
         }
         }
