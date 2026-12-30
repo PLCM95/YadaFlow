@@ -1,0 +1,68 @@
+# GitHub Actions: unsigned YadaFlow IPA for BariStore re-signing.
+# Manual dispatch only — ordinary pushes never spend macOS minutes.
+# Every build needs sun's explicit confirmation first.
+# Steps mirror .circleci/config.yml; identity material is injected
+# locally after download, never present in this repo or CI.
+
+name: Unsigned IPA macos26 (Xcode 26.3)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
+
+jobs:
+  build-unsigned-ipa:
+    runs-on: macos-26
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check pinned Xcode
+        run: |
+          [ -d "$DEVELOPER_DIR" ] || { echo "Pinned Xcode not on this runner: $DEVELOPER_DIR" >&2; exit 1; }
+          xcodebuild -version
+          swift --version
+
+      - name: Generate project (globs App/*.swift)
+        run: |
+          cd ios
+          python3 Tools/generate_project.py
+
+      - name: Build unsigned Release app
+        run: |
+          cd ios
+          set -o pipefail
+          xcodebuild -project TDSCarKit.xcodeproj -scheme TDSCarKit \
+            -configuration Release -sdk iphoneos CODE_SIGNING_ALLOWED=NO \
+            -derivedDataPath build/source 2>&1 | tee ../xcodebuild.log
+
+      - name: Package unsigned IPA
+        run: |
+          APP=$(find ios/build/source/Build/Products/Release-iphoneos -maxdepth 1 -name "*.app" | head -1)
+          test -n "$APP"
+          mkdir -p build/Payload
+          cp -R "$APP" build/Payload/
+          cd build && zip -qry YadaFlow-unsigned.ipa Payload && cd ..
+          shasum -a 256 build/YadaFlow-unsigned.ipa > build/YadaFlow-unsigned.ipa.sha256
+          ls -lh build/YadaFlow-unsigned.ipa
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: YadaFlow-unsigned-${{ github.sha }}
+          path: |
+            build/YadaFlow-unsigned.ipa
+            build/YadaFlow-unsigned.ipa.sha256
+
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: xcodebuild-log
+          path: xcodebuild.log
+          if-no-files-found: ignore
